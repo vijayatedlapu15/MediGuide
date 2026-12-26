@@ -40,7 +40,7 @@ const analyzeLabSchema = z.object({
 
 export const analyzeLabReport = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => analyzeLabSchema.parse(d))
+  .validator((d) => analyzeLabSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { enforceRateLimit, getConfiguredAiProvider, callMedicalEducationAI } =
       await import("./ai.server");
@@ -143,7 +143,7 @@ export const listLabResults = createServerFn({ method: "GET" })
 
 export const deleteLabResult = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
+  .validator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
     const { error } = await context.supabase
       .from("lab_results")

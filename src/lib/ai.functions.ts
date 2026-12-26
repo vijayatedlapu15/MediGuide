@@ -39,7 +39,7 @@ export const getAssistantStatus = createServerFn({ method: "GET" })
 
 export const askAssistant = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => inputSchema.parse(d))
+  .validator((d) => inputSchema.parse(d))
   .handler(async ({ data, context }) => {
     const {
       enforceRateLimit,
@@ -180,7 +180,7 @@ export const listSessions = createServerFn({ method: "GET" })
 
 export const getSessionMessages = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ sessionId: z.string().uuid() }).parse(d))
+  .validator((d) => z.object({ sessionId: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
     const { data: session } = await context.supabase
       .from("chat_sessions")
@@ -204,7 +204,7 @@ export const getSessionMessages = createServerFn({ method: "GET" })
 
 export const deleteSession = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ sessionId: z.string().uuid() }).parse(d))
+  .validator((d) => z.object({ sessionId: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
     const { error } = await context.supabase
       .from("chat_sessions")

@@ -29,7 +29,7 @@ export const getProfile = createServerFn({ method: "GET" })
 
 export const updateProfile = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => updateProfileSchema.parse(d))
+  .validator((d) => updateProfileSchema.parse(d))
   .handler(async ({ data, context }) => {
     const patch: Record<string, unknown> = {
       id: context.userId,
@@ -82,7 +82,7 @@ export const exportAllUserData = createServerFn({ method: "GET" })
 
 export const deleteUserHealthData = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ deleteAccount: z.boolean().default(false) }).parse(d))
+  .validator((d) => z.object({ deleteAccount: z.boolean().default(false) }).parse(d))
   .handler(async ({ data, context }) => {
     // Delete user-owned health records via RLS-authenticated client
     const tables = [

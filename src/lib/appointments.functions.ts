@@ -133,7 +133,7 @@ export const listAppointments = createServerFn({ method: "GET" })
 
 export const createAppointment = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => createAppointmentSchema.parse(d))
+  .validator((d) => createAppointmentSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { data: inserted, error } = await context.supabase
       .from("appointments")
@@ -159,7 +159,7 @@ export const createAppointment = createServerFn({ method: "POST" })
 
 export const updateAppointment = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => updateAppointmentSchema.parse(d))
+  .validator((d) => updateAppointmentSchema.parse(d))
   .handler(async ({ data, context }) => {
     const patch: Database["public"]["Tables"]["appointments"]["Update"] = {};
     if (data.title !== undefined) patch.title = data.title;
@@ -189,7 +189,7 @@ export const updateAppointment = createServerFn({ method: "POST" })
 
 export const deleteAppointment = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
+  .validator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
     const { error } = await context.supabase
       .from("appointments")
@@ -202,7 +202,7 @@ export const deleteAppointment = createServerFn({ method: "POST" })
 
 export const generateAppointmentPrep = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
+  .validator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
     const { data: row, error } = await context.supabase
       .from("appointments")
