@@ -63,7 +63,7 @@ const COMMON_LAB_GLOSSARY: Array<{ pattern: RegExp; explanation: string }> = [
     explanation: "Red blood cells transport oxygen throughout your body.",
   },
   {
-    pattern: /\b(?:platelets|plt)\b/i,
+    pattern: /\b(?:platelet(?:s)?|plt)\b/i,
     explanation: "Platelets are tiny cell fragments that help blood clot to stop bleeding.",
   },
   {
@@ -182,9 +182,22 @@ const KNOWN_UNIT_RE =
 /**
  * Deterministically parses laboratory lines without inventing missing values, units, or ranges.
  */
+
 export function parseLabText(rawText: string): ExtractedLabItem[] {
-  const normalized = rawText
-    .replace(/\r/g, "\n")
+  // Preserve existing line breaks. If PDF extraction flattened the report,
+  // insert boundaries before recognized laboratory test names.
+  const hasLineBreaks = /[\r\n;]/.test(rawText);
+
+  const preparedText = hasLineBreaks
+    ? rawText.replace(/\r/g, "\n")
+    : rawText
+        .replace(/\s+/g, " ")
+        .replace(
+          /\b(?=(?:hemoglobin|hematocrit|white\s*blood\s*cell(?:\s*\(wbc\))?(?:\s*count)?|wbc|red\s*blood\s*cell|rbc|platelet(?:s)?(?:\s*count)?|plt|fasting\s*blood\s*glucose|fasting\s*glucose|glucose|blood\s*sugar|hba1c|a1c|total\s*cholesterol|cholesterol|ldl|hdl|triglycerides|tsh|creatinine|egfr|alt|sgpt|ast|sgot|sodium|potassium|vitamin\s*d|ferritin)\b)/gi,
+          "\n",
+        );
+
+  const normalized = preparedText
     .split(/\n|;/)
     .map((line) => line.replace(/\s+/g, " ").trim())
     .filter((line) => line.length >= 3);
@@ -193,16 +206,19 @@ export function parseLabText(rawText: string): ExtractedLabItem[] {
   const seen = new Set<string>();
 
   for (const line of normalized) {
-    // Pattern 1: "Test Name: 13.2 g/dL (12.0 - 15.5)" or "Test Name   13.2   g/dL   12.0-15.5"
     const match = line.match(
       /^([A-Za-z][A-Za-z0-9\s,./()\-+%#]{1,60}?)\s*[:=\t ]+\s*(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([A-Za-z/%µ^0-9.]+)?(?:\s+(?:ref(?:erence)?(?:\s*range)?\s*[:=]?\s*)?\(?([<>]=?\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:-|–|to)\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\)?)?/i,
     );
 
     if (!match) continue;
 
-    const rawName = match[1].replace(/[:=-]+$/, "").trim();
+    let rawName = match[1].replace(/[:=-]+$/, "").trim();
+
+    if (/^WBC\)\s*Count$/i.test(rawName)) {
+      rawName = "White Blood Cell (WBC) Count";
+    }
     if (!rawName || rawName.length < 2) continue;
-    // Skip obvious non-test headers like dates, page numbers, phone numbers
+
     if (
       /^(?:page|date|dob|age|patient|doctor|specimen|collected|reported|report|id|phone|fax)\b/i.test(
         rawName,
@@ -214,20 +230,13 @@ export function parseLabText(rawText: string): ExtractedLabItem[] {
     const valueStr = match[2];
     const numericValue = Number(valueStr.replace(/,/g, ""));
     const candidateUnit = match[3]?.trim() ?? null;
+
     const unit =
       candidateUnit && (KNOWN_UNIT_RE.test(candidateUnit) || /[/%]/.test(candidateUnit))
         ? candidateUnit
         : null;
 
-    let referenceRange = match[4]?.trim() ?? null;
-    if (!referenceRange) {
-      const trailingRange = line.match(
-        /\(?\s*((?:[<>]=?\s*-?\d+(?:\.\d+)?)|(?:-?\d+(?:\.\d+)?\s*(?:-|–|to)\s*-?\d+(?:\.\d+)?))\s*\)?\s*$/i,
-      );
-      if (trailingRange && trailingRange[1] !== valueStr) {
-        referenceRange = trailingRange[1].trim();
-      }
-    }
+    const referenceRange = match[4]?.trim() ?? null;
 
     const dedupeKey = `${rawName.toLowerCase()}::${valueStr}`;
     if (seen.has(dedupeKey)) continue;
