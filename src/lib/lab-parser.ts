@@ -146,10 +146,14 @@ function evaluateStatus(
 ): LabValueStatus {
   if (numericValue === null || !referenceRange) return "unverified";
 
-  const rangeMatch = referenceRange.match(/(-?\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(-?\d+(?:\.\d+)?)/i);
+  const cleanRange = referenceRange.replace(/,/g, "");
+
+  const rangeMatch = cleanRange.match(/(-?\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(-?\d+(?:\.\d+)?)/i);
+
   if (rangeMatch) {
     const low = Number(rangeMatch[1]);
     const high = Number(rangeMatch[2]);
+
     if (!Number.isNaN(low) && !Number.isNaN(high) && low <= high) {
       if (numericValue < low) return "low";
       if (numericValue > high) return "high";
@@ -157,27 +161,23 @@ function evaluateStatus(
     }
   }
 
-  const ltMatch = referenceRange.match(/^(?:<|<=|under|below)\s*(-?\d+(?:\.\d+)?)/i);
+  const ltMatch = cleanRange.match(/^(?:<|<=|under|below)\s*(-?\d+(?:\.\d+)?)/i);
+
   if (ltMatch) {
-    const max = Number(ltMatch[1]);
-    if (!Number.isNaN(max)) {
-      return numericValue <= max ? "normal" : "high";
-    }
+    return numericValue <= Number(ltMatch[1]) ? "normal" : "high";
   }
 
-  const gtMatch = referenceRange.match(/^(?:>|>=|over|above)\s*(-?\d+(?:\.\d+)?)/i);
+  const gtMatch = cleanRange.match(/^(?:>|>=|over|above)\s*(-?\d+(?:\.\d+)?)/i);
+
   if (gtMatch) {
-    const min = Number(gtMatch[1]);
-    if (!Number.isNaN(min)) {
-      return numericValue >= min ? "normal" : "low";
-    }
+    return numericValue >= Number(gtMatch[1]) ? "normal" : "low";
   }
 
   return "unverified";
 }
 
 const KNOWN_UNIT_RE =
-  /^(?:g\/dL|mg\/dL|mmol\/L|µmol\/L|umol\/L|mEq\/L|U\/L|IU\/L|mIU\/L|µIU\/mL|uIU\/mL|ng\/mL|pg\/mL|ng\/dL|K\/uL|M\/uL|10\^3\/uL|10\^6\/uL|cells\/uL|fL|pg|%|mm\/hr|sec|mL\/min(?:\/1\.73m2)?)$/i;
+  /^(?:g\/dL|mg\/dL|mmol\/L|µmol\/L|umol\/L|mEq\/L|U\/L|IU\/L|mIU\/L|µIU\/mL|uIU\/mL|ng\/mL|pg\/mL|ng\/dL|K\/uL|M\/uL|10\^3\/uL|10\^6\/uL|cells\/uL|cells\/mcL|cells\/µL|cells\/mL|fL|pg|%|mm\/hr|sec|mL\/min(?:\/1\.73m2)?)$/i;
 
 /**
  * Deterministically parses laboratory lines without inventing missing values, units, or ranges.
@@ -195,7 +195,7 @@ export function parseLabText(rawText: string): ExtractedLabItem[] {
   for (const line of normalized) {
     // Pattern 1: "Test Name: 13.2 g/dL (12.0 - 15.5)" or "Test Name   13.2   g/dL   12.0-15.5"
     const match = line.match(
-      /^([A-Za-z][A-Za-z0-9\s,./()\-+%#]{1,60}?)\s*[:=\t ]+\s*(-?\d+(?:\.\d+)?)\s*([A-Za-z/%µ^0-9.]+)?(?:\s+(?:ref(?:erence)?(?:\s*range)?\s*[:=]?\s*)?\(?([<>]=?\s*-?\d+(?:\.\d+)?|-?\d+(?:\.\d+)?\s*(?:-|–|to)\s*-?\d+(?:\.\d+)?)\)?)?/i,
+      /^([A-Za-z][A-Za-z0-9\s,./()\-+%#]{1,60}?)\s*[:=\t ]+\s*(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([A-Za-z/%µ^0-9.]+)?(?:\s+(?:ref(?:erence)?(?:\s*range)?\s*[:=]?\s*)?\(?([<>]=?\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:-|–|to)\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\)?)?/i,
     );
 
     if (!match) continue;
@@ -204,13 +204,15 @@ export function parseLabText(rawText: string): ExtractedLabItem[] {
     if (!rawName || rawName.length < 2) continue;
     // Skip obvious non-test headers like dates, page numbers, phone numbers
     if (
-      /^(?:page|date|dob|age|patient|doctor|specimen|collected|reported|phone|fax)\b/i.test(rawName)
+      /^(?:page|date|dob|age|patient|doctor|specimen|collected|reported|report|id|phone|fax)\b/i.test(
+        rawName,
+      )
     ) {
       continue;
     }
 
     const valueStr = match[2];
-    const numericValue = Number(valueStr);
+    const numericValue = Number(valueStr.replace(/,/g, ""));
     const candidateUnit = match[3]?.trim() ?? null;
     const unit =
       candidateUnit && (KNOWN_UNIT_RE.test(candidateUnit) || /[/%]/.test(candidateUnit))
