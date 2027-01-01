@@ -1,6 +1,6 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { supabase } from "@/integrations/supabase/client";
+import { authClient } from "@/lib/auth-client";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { Disclaimer } from "@/components/Disclaimer";
@@ -27,14 +27,19 @@ function RegisterPage() {
 
   useEffect(() => {
     let active = true;
-    supabase.auth.getUser().then(async ({ data, error }) => {
-      if (!active) return;
-      if (data.user && !error) {
-        navigate({ to: "/dashboard", replace: true });
-        return;
-      }
-      if (active) setChecking(false);
-    });
+    authClient
+      .getSession({ query: { disableCookieCache: true } })
+      .then(({ data }) => {
+        if (!active) return;
+        if (data?.user) {
+          navigate({ to: "/dashboard", replace: true });
+          return;
+        }
+        setChecking(false);
+      })
+      .catch(() => {
+        if (active) setChecking(false);
+      });
     return () => {
       active = false;
     };

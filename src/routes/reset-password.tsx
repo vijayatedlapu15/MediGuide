@@ -1,12 +1,13 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { supabase } from "@/integrations/supabase/client";
+import { authClient } from "@/lib/auth-client";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { toast } from "sonner";
 import { AlertCircle, CheckCircle2, Eye, EyeOff, Loader2 } from "lucide-react";
 
 export const Route = createFileRoute("/reset-password")({
+  ssr: false,
   head: () => ({
     meta: [
       { title: "Set New Password — MediGuide AI" },
@@ -22,7 +23,7 @@ export const Route = createFileRoute("/reset-password")({
 function ResetPasswordPage() {
   const navigate = useNavigate();
   const [ready, setReady] = useState(false);
-  const [hasRecoverySession, setHasRecoverySession] = useState(false);
+  const [resetToken, setResetToken] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -31,63 +32,33 @@ function ResetPasswordPage() {
   const [success, setSuccess] = useState(false);
 
   useEffect(() => {
-    let active = true;
+    const params = new URLSearchParams(window.location.search);
+    const errorParam = params.get("error");
+    const token = params.get("token");
 
-    async function initRecovery() {
-      const params = new URLSearchParams(window.location.search);
-      const code = params.get("code");
-      const tokenHash = params.get("token_hash");
-      const type = params.get("type");
-
-      try {
-        if (code) {
-          const { error } = await supabase.auth.exchangeCodeForSession(code);
-          if (error) throw error;
-        } else if (tokenHash && type === "recovery") {
-          const { error } = await supabase.auth.verifyOtp({
-            token_hash: tokenHash,
-            type: "recovery",
-          });
-          if (error) throw error;
-        }
-
-        const { data } = await supabase.auth.getSession();
-        if (active) {
-          setHasRecoverySession(!!data.session);
-          setReady(true);
-        }
-      } catch (err) {
-        if (active) {
-          setErrorMsg(
-            err instanceof Error
-              ? err.message
-              : "This password reset link is invalid or has expired.",
-          );
-          setHasRecoverySession(false);
-          setReady(true);
-        }
-      }
+    if (errorParam) {
+      setErrorMsg(
+        errorParam.toLowerCase().includes("expired")
+          ? "This password reset link has expired. Please request a new reset link."
+          : "This password reset link is invalid or has already been used.",
+      );
+      setResetToken(null);
+    } else if (token && token.trim()) {
+      setResetToken(token.trim());
+    } else {
+      setResetToken(null);
     }
-
-    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      if (!active) return;
-      if (event === "PASSWORD_RECOVERY" || (event === "SIGNED_IN" && session)) {
-        setHasRecoverySession(true);
-        setReady(true);
-      }
-    });
-
-    initRecovery();
-    return () => {
-      active = false;
-      sub.subscription.unsubscribe();
-    };
+    setReady(true);
   }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
 
+    if (!resetToken) {
+      setErrorMsg("Missing password reset token. Please request a new reset link.");
+      return;
+    }
     if (password.length < 8) {
       setErrorMsg("Password must be at least 8 characters long.");
       return;
@@ -99,12 +70,17 @@ function ResetPasswordPage() {
 
     setLoading(true);
     try {
-      const { error } = await supabase.auth.updateUser({ password });
-      if (error) throw error;
+      const { error } = await authClient.resetPassword({
+        newPassword: password,
+        token: resetToken,
+      });
+      if (error) {
+        throw new Error(error.message || "Failed to update password.");
+      }
       setSuccess(true);
       toast.success("Password updated successfully");
       setTimeout(() => {
-        navigate({ to: "/dashboard", replace: true });
+        navigate({ to: "/auth", search: { mode: "signin" }, replace: true });
       }, 1500);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to update password.";
@@ -137,10 +113,10 @@ function ResetPasswordPage() {
               <CheckCircle2 className="h-5 w-5 shrink-0 mt-0.5" aria-hidden />
               <div>
                 <p className="font-medium">Password updated</p>
-                <p className="mt-1">Redirecting you to your dashboard…</p>
+                <p className="mt-1">Redirecting you to sign in…</p>
               </div>
             </div>
-          ) : !hasRecoverySession ? (
+          ) : !resetToken ? (
             <div className="mt-6 space-y-4">
               <div
                 role="alert"
@@ -149,7 +125,7 @@ function ResetPasswordPage() {
                 <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />
                 <span>
                   {errorMsg ??
-                    "No active password reset session found. Please request a new reset link."}
+                    "No active password reset token found. Please request a new reset link."}
                 </span>
               </div>
               <Link

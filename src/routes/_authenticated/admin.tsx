@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import { useServerFn } from "@tanstack/react-start";
+import { getMyRoles, listAuditLogs } from "@/lib/admin.functions";
 import { Shield } from "lucide-react";
 
 export const Route = createFileRoute("/_authenticated/admin")({
@@ -9,33 +10,23 @@ export const Route = createFileRoute("/_authenticated/admin")({
 });
 
 function AdminPage() {
-  const { data: roles } = useQuery({
+  const getMyRolesFn = useServerFn(getMyRoles);
+  const listAuditLogsFn = useServerFn(listAuditLogs);
+
+  const { data: roleInfo } = useQuery({
     queryKey: ["my_roles"],
-    queryFn: async () => {
-      const { data: u } = await supabase.auth.getUser();
-      if (!u.user) return [] as string[];
-      const { data } = await supabase.from("user_roles").select("role").eq("user_id", u.user.id);
-      return (data ?? []).map((r) => r.role);
-    },
+    queryFn: () => getMyRolesFn(),
   });
 
-  const isAdmin = roles?.includes("admin");
+  const isAdmin = roleInfo?.isAdmin ?? false;
 
   const { data: audit } = useQuery({
     queryKey: ["audit_log"],
-    enabled: !!isAdmin,
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("audit_log")
-        .select("id,action,meta,created_at,user_id")
-        .order("created_at", { ascending: false })
-        .limit(100);
-      if (error) throw error;
-      return data;
-    },
+    enabled: isAdmin,
+    queryFn: () => listAuditLogsFn(),
   });
 
-  if (!roles) return <p className="text-sm text-muted-foreground">Loading…</p>;
+  if (!roleInfo) return <p className="text-sm text-muted-foreground">Loading…</p>;
 
   if (!isAdmin) {
     return (

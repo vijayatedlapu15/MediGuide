@@ -1,6 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
+import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { db } from "@/db";
+import { medicationLookups, type JsonValue } from "@/db/schema";
+import { requireAuth } from "@/lib/auth-middleware";
 
 export type MedicationInfo = {
   found: boolean;
@@ -18,6 +21,13 @@ export type MedicationInfo = {
   suggestions: string[];
   sourceLabel: string;
   disclaimer: string;
+};
+
+export type MedicationLookupRecord = {
+  id: string;
+  medication: string;
+  info: JsonValue | null;
+  created_at: string;
 };
 
 const lookupSchema = z.object({
@@ -74,7 +84,7 @@ async function fetchRxNormSuggestions(name: string): Promise<string[]> {
 }
 
 export const lookupMedication = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => lookupSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { enforceRateLimit, getConfiguredAiProvider, callMedicalEducationAI } =
@@ -186,37 +196,44 @@ FDA Interactions: ${interactions ?? "Not provided"}`,
     };
 
     // Save to user's medication_lookups history
-    await context.supabase.from("medication_lookups").insert({
-      user_id: context.userId,
+    await db.insert(medicationLookups).values({
+      userId: context.userId,
       medication: genericNames[0] || brandNames[0] || query,
-      info: info as unknown as never,
+      info: info as unknown as JsonValue,
     });
 
     return info;
   });
 
 export const listMedicationLookups = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("medication_lookups")
-      .select("id,medication,info,created_at")
-      .eq("user_id", context.userId)
-      .order("created_at", { ascending: false })
+    const rows = await db
+      .select()
+      .from(medicationLookups)
+      .where(eq(medicationLookups.userId, context.userId))
+      .orderBy(desc(medicationLookups.createdAt))
       .limit(20);
-    if (error) throw error;
-    return data ?? [];
+
+    return rows.map((r): MedicationLookupRecord => ({
+      id: r.id,
+      medication: r.medication,
+      info: r.info,
+      created_at: r.createdAt.toISOString(),
+    }));
   });
 
 export const deleteMedicationLookup = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
-    const { error } = await context.supabase
-      .from("medication_lookups")
-      .delete()
-      .eq("id", data.id)
-      .eq("user_id", context.userId);
-    if (error) throw error;
+    const deleted = await db
+      .delete(medicationLookups)
+      .where(and(eq(medicationLookups.id, data.id), eq(medicationLookups.userId, context.userId)))
+      .returning({ id: medicationLookups.id });
+
+    if (deleted.length === 0) {
+      throw new Error("Medication lookup not found or access denied.");
+    }
     return { deleted: true };
   });

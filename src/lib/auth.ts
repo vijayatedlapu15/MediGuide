@@ -4,15 +4,33 @@ import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { db } from "@/db";
-import { accounts, profiles, sessions, userRoles, users, verifications } from "@/db/schema";
+import {
+  accounts,
+  auditLog,
+  profiles,
+  sessions,
+  userRoles,
+  users,
+  verifications,
+} from "@/db/schema";
 import { sendResetPasswordEmail, sendVerificationEmail } from "./email.server";
+
+function normalizeOrigin(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return withScheme.replace(/\/+$/, "");
+}
 
 function getBaseUrl(): string {
   const configured = process.env.BETTER_AUTH_URL?.trim();
   if (configured) return configured.replace(/\/+$/, "");
 
-  const vercelUrl = process.env.VERCEL_URL?.trim();
-  if (vercelUrl) return `https://${vercelUrl.replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
+  const prodVercel = normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL);
+  if (prodVercel) return prodVercel;
+
+  const vercelUrl = normalizeOrigin(process.env.VERCEL_URL);
+  if (vercelUrl) return vercelUrl;
 
   return "http://localhost:3000";
 }
@@ -20,13 +38,13 @@ function getBaseUrl(): string {
 function getTrustedOrigins(): string[] {
   const candidates = [
     "http://localhost:3000",
+    ...(process.env.NODE_ENV !== "production" ? ["http://127.0.0.1:3000"] : []),
     process.env.BETTER_AUTH_URL?.trim(),
+    process.env.VITE_BETTER_AUTH_URL?.trim(),
     process.env.VITE_APP_URL?.trim(),
-    process.env.VERCEL_URL?.trim()
-      ? `https://${process.env.VERCEL_URL.trim()
-          .replace(/^https?:\/\//, "")
-          .replace(/\/+$/, "")}`
-      : undefined,
+    normalizeOrigin(process.env.VERCEL_URL),
+    normalizeOrigin(process.env.VERCEL_BRANCH_URL),
+    normalizeOrigin(process.env.VERCEL_PROJECT_PRODUCTION_URL),
   ];
   return [
     ...new Set(candidates.filter((v): v is string => Boolean(v)).map((v) => v.replace(/\/+$/, ""))),
@@ -60,7 +78,9 @@ function createBetterAuth() {
       database: {
         generateId: "uuid",
       },
-      useSecureCookies: process.env.NODE_ENV === "production",
+      useSecureCookies: process.env.VERCEL === "1" || getBaseUrl().startsWith("https://"),
+      disableOriginCheck: false,
+      disableCSRFCheck: false,
     },
     emailAndPassword: {
       enabled: true,
@@ -134,6 +154,12 @@ function createBetterAuth() {
                 role: "user",
               })
               .onConflictDoNothing();
+
+            await db.insert(auditLog).values({
+              userId: user.id,
+              action: "account_created",
+              meta: { source: "better_auth" },
+            });
           },
         },
       },

@@ -46,10 +46,11 @@ function PrivacyPage() {
           <section>
             <h2 className="text-lg font-semibold text-foreground">How your data is isolated</h2>
             <p className="mt-2">
-              Account data is stored in a PostgreSQL database (Supabase) protected by Row-Level
-              Security (RLS) policies so authenticated users can only query, update, or delete their
-              own records. Connections use HTTPS/TLS in transit. MediGuide AI is an educational tool
-              and is not presented as a HIPAA-covered medical record system.
+              Account data is stored in a Neon PostgreSQL database protected by authenticated
+              HTTP-only session cookies and strict server-side per-user ownership checks so
+              authenticated users can only query, update, or delete their own records. Connections
+              use HTTPS/TLS in transit. MediGuide AI is an educational tool and is not presented as
+              a HIPAA-covered medical record system.
             </p>
           </section>
 

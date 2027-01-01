@@ -1,6 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { db } from "@/db";
+import { chatMessages, chatSessions, profiles, type JsonValue } from "@/db/schema";
+import { requireAuth } from "@/lib/auth-middleware";
 
 export type StructuredResponse = {
   summary?: string;
@@ -19,6 +22,23 @@ export type AskResult = {
   severity: string;
 };
 
+export type ChatSessionSummary = {
+  id: string;
+  title: string;
+  topic: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ChatMessageItem = {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  structured: JsonValue | null;
+  severity: string | null;
+  created_at: string;
+};
+
 const inputSchema = z.object({
   sessionId: z.string().uuid().optional(),
   message: z.string().trim().min(1, "Please enter a question.").max(4000),
@@ -27,7 +47,7 @@ const inputSchema = z.object({
 });
 
 export const getAssistantStatus = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .handler(async () => {
     const { getConfiguredAiProvider } = await import("./ai.server");
     const provider = getConfiguredAiProvider();
@@ -38,7 +58,7 @@ export const getAssistantStatus = createServerFn({ method: "GET" })
   });
 
 export const askAssistant = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => inputSchema.parse(d))
   .handler(async ({ data, context }) => {
     const {
@@ -53,13 +73,17 @@ export const askAssistant = createServerFn({ method: "POST" })
     // Optional consented profile context (only if user explicitly opted in)
     let profileContextNote = "";
     if (data.includeProfileContext) {
-      const { data: profile } = await context.supabase
-        .from("profiles")
-        .select("age,sex,consent_accepted_at")
-        .eq("id", context.userId)
-        .maybeSingle();
+      const [profile] = await db
+        .select({
+          age: profiles.age,
+          sex: profiles.sex,
+          consentAcceptedAt: profiles.consentAcceptedAt,
+        })
+        .from(profiles)
+        .where(eq(profiles.id, context.userId))
+        .limit(1);
 
-      if (profile?.consent_accepted_at) {
+      if (profile?.consentAcceptedAt) {
         const parts: string[] = [];
         if (profile.age) parts.push(`Age: ${profile.age}`);
         if (profile.sex) parts.push(`Sex: ${profile.sex}`);
@@ -72,35 +96,35 @@ export const askAssistant = createServerFn({ method: "POST" })
     // Ensure or verify session ownership
     let sessionId = data.sessionId;
     if (sessionId) {
-      const { data: existing, error: verifyErr } = await context.supabase
-        .from("chat_sessions")
-        .select("id")
-        .eq("id", sessionId)
-        .eq("user_id", context.userId)
-        .maybeSingle();
-      if (verifyErr || !existing) {
+      const [existing] = await db
+        .select({ id: chatSessions.id })
+        .from(chatSessions)
+        .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, context.userId)))
+        .limit(1);
+      if (!existing) {
         throw new Error("Conversation not found or access denied.");
       }
     } else {
-      const { data: created, error: createErr } = await context.supabase
-        .from("chat_sessions")
-        .insert({
-          user_id: context.userId,
+      const [created] = await db
+        .insert(chatSessions)
+        .values({
+          userId: context.userId,
           title: data.message.slice(0, 60),
           topic: data.topic,
         })
-        .select("id")
-        .single();
-      if (createErr) throw createErr;
+        .returning({ id: chatSessions.id });
       sessionId = created.id;
     }
 
     // Load prior messages for context
-    const { data: history } = await context.supabase
-      .from("chat_messages")
-      .select("role,content")
-      .eq("session_id", sessionId)
-      .order("created_at", { ascending: true })
+    const history = await db
+      .select({
+        role: chatMessages.role,
+        content: chatMessages.content,
+      })
+      .from(chatMessages)
+      .where(and(eq(chatMessages.sessionId, sessionId), eq(chatMessages.userId, context.userId)))
+      .orderBy(asc(chatMessages.createdAt))
       .limit(16);
 
     const promptMessage = `${data.message}${profileContextNote}`;
@@ -108,8 +132,8 @@ export const askAssistant = createServerFn({ method: "POST" })
     let structured: StructuredResponse;
     try {
       structured = await callMedicalEducationAI({
-        history: (history ?? []).map((m) => ({
-          role: m.role as "user" | "assistant" | "system",
+        history: history.map((m) => ({
+          role: m.role,
           content: m.content,
         })),
         userMessage: promptMessage,
@@ -133,84 +157,112 @@ export const askAssistant = createServerFn({ method: "POST" })
       }
     }
 
-    // Persist user message and assistant response after successful generation
-    const { error: userMsgErr } = await context.supabase.from("chat_messages").insert({
-      session_id: sessionId,
-      user_id: context.userId,
-      role: "user",
-      content: data.message,
-    });
-    if (userMsgErr) throw userMsgErr;
-
     const severity = (structured.severity ?? "routine") as
       "routine" | "soon" | "urgent" | "emergency";
 
-    const { error: assistantMsgErr } = await context.supabase.from("chat_messages").insert({
-      session_id: sessionId,
-      user_id: context.userId,
-      role: "assistant",
-      content: JSON.stringify(structured),
-      structured: structured as unknown as never,
-      severity,
-    });
-    if (assistantMsgErr) throw assistantMsgErr;
+    // Persist user message, assistant response, and session timestamp atomically
+    await db.transaction(async (tx) => {
+      await tx.insert(chatMessages).values({
+        sessionId,
+        userId: context.userId,
+        role: "user",
+        content: data.message,
+      });
 
-    await context.supabase
-      .from("chat_sessions")
-      .update({ updated_at: new Date().toISOString() })
-      .eq("id", sessionId)
-      .eq("user_id", context.userId);
+      await tx.insert(chatMessages).values({
+        sessionId,
+        userId: context.userId,
+        role: "assistant",
+        content: JSON.stringify(structured),
+        structured: structured as JsonValue,
+        severity,
+      });
+
+      await tx
+        .update(chatSessions)
+        .set({ updatedAt: new Date() })
+        .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, context.userId)));
+    });
 
     const result: AskResult = { sessionId, structured, severity };
     return result;
   });
 
 export const listSessions = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("chat_sessions")
-      .select("id,title,topic,created_at,updated_at")
-      .eq("user_id", context.userId)
-      .order("updated_at", { ascending: false })
+    const rows = await db
+      .select({
+        id: chatSessions.id,
+        title: chatSessions.title,
+        topic: chatSessions.topic,
+        createdAt: chatSessions.createdAt,
+        updatedAt: chatSessions.updatedAt,
+      })
+      .from(chatSessions)
+      .where(eq(chatSessions.userId, context.userId))
+      .orderBy(desc(chatSessions.updatedAt))
       .limit(50);
-    if (error) throw error;
-    return data ?? [];
+
+    return rows.map((r): ChatSessionSummary => ({
+      id: r.id,
+      title: r.title,
+      topic: r.topic,
+      created_at: r.createdAt.toISOString(),
+      updated_at: r.updatedAt.toISOString(),
+    }));
   });
 
 export const getSessionMessages = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => z.object({ sessionId: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
-    const { data: session } = await context.supabase
-      .from("chat_sessions")
-      .select("id")
-      .eq("id", data.sessionId)
-      .eq("user_id", context.userId)
-      .maybeSingle();
+    const [session] = await db
+      .select({ id: chatSessions.id })
+      .from(chatSessions)
+      .where(and(eq(chatSessions.id, data.sessionId), eq(chatSessions.userId, context.userId)))
+      .limit(1);
+
     if (!session) {
       throw new Error("Conversation not found.");
     }
 
-    const { data: msgs, error } = await context.supabase
-      .from("chat_messages")
-      .select("id,role,content,structured,severity,created_at")
-      .eq("session_id", data.sessionId)
-      .eq("user_id", context.userId)
-      .order("created_at", { ascending: true });
-    if (error) throw error;
-    return msgs ?? [];
+    const msgs = await db
+      .select({
+        id: chatMessages.id,
+        role: chatMessages.role,
+        content: chatMessages.content,
+        structured: chatMessages.structured,
+        severity: chatMessages.severity,
+        createdAt: chatMessages.createdAt,
+      })
+      .from(chatMessages)
+      .where(
+        and(eq(chatMessages.sessionId, data.sessionId), eq(chatMessages.userId, context.userId)),
+      )
+      .orderBy(asc(chatMessages.createdAt));
+
+    return msgs.map((m): ChatMessageItem => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      structured: m.structured,
+      severity: m.severity,
+      created_at: m.createdAt.toISOString(),
+    }));
   });
 
 export const deleteSession = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => z.object({ sessionId: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
-    const { error } = await context.supabase
-      .from("chat_sessions")
-      .delete()
-      .eq("id", data.sessionId)
-      .eq("user_id", context.userId);
-    if (error) throw error;
+    const deleted = await db
+      .delete(chatSessions)
+      .where(and(eq(chatSessions.id, data.sessionId), eq(chatSessions.userId, context.userId)))
+      .returning({ id: chatSessions.id });
+
+    if (deleted.length === 0) {
+      throw new Error("Conversation not found or access denied.");
+    }
     return { deleted: true };
   });

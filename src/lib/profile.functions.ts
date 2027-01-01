@@ -1,6 +1,46 @@
 import { createServerFn } from "@tanstack/react-start";
+import { getRequest } from "@tanstack/react-start/server";
+import { desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { db } from "@/db";
+import {
+  appointments,
+  auditLog,
+  chatMessages,
+  chatSessions,
+  labResults,
+  medicationLookups,
+  profiles,
+  users,
+} from "@/db/schema";
+import { auth } from "@/lib/auth";
+import { requireAuth } from "@/lib/auth-middleware";
+
+export type ProfileRecord = {
+  id: string;
+  display_name: string | null;
+  age: number | null;
+  sex: string | null;
+  locale: string | null;
+  consent_accepted_at: string | null;
+  onboarding_complete: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+function toProfileRecord(row: typeof profiles.$inferSelect): ProfileRecord {
+  return {
+    id: row.id,
+    display_name: row.displayName,
+    age: row.age,
+    sex: row.sex,
+    locale: row.locale,
+    consent_accepted_at: row.consentAcceptedAt ? row.consentAcceptedAt.toISOString() : null,
+    onboarding_complete: row.onboardingComplete,
+    created_at: row.createdAt.toISOString(),
+    updated_at: row.updatedAt.toISOString(),
+  };
+}
 
 const updateProfileSchema = z.object({
   display_name: z.string().trim().max(80).nullable().optional(),
@@ -10,122 +50,209 @@ const updateProfileSchema = z.object({
 });
 
 export const getProfile = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("profiles")
-      .select(
-        "id,display_name,age,sex,locale,consent_accepted_at,onboarding_complete,created_at,updated_at",
-      )
-      .eq("id", context.userId)
-      .maybeSingle();
-    if (error) throw error;
+    const [row] = await db.select().from(profiles).where(eq(profiles.id, context.userId)).limit(1);
 
     return {
-      profile: data,
+      profile: row ? toProfileRecord(row) : null,
       email: context.userEmail,
     };
   });
 
 export const updateProfile = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => updateProfileSchema.parse(d))
   .handler(async ({ data, context }) => {
-    const patch: Record<string, unknown> = {
-      id: context.userId,
-      onboarding_complete: true,
-    };
-    if (data.display_name !== undefined) patch.display_name = data.display_name || null;
-    if (data.age !== undefined) patch.age = data.age;
-    if (data.sex !== undefined) patch.sex = data.sex || null;
-    if (data.consent_accepted !== undefined) {
-      patch.consent_accepted_at = data.consent_accepted ? new Date().toISOString() : null;
-    }
+    const displayName = data.display_name !== undefined ? data.display_name || null : undefined;
+    const sex = data.sex !== undefined ? data.sex || null : undefined;
+    const consentAcceptedAt =
+      data.consent_accepted !== undefined ? (data.consent_accepted ? new Date() : null) : undefined;
 
-    const { data: saved, error } = await context.supabase
-      .from("profiles")
-      .upsert(patch as never, { onConflict: "id" })
-      .select("id,display_name,age,sex,locale,consent_accepted_at,onboarding_complete,updated_at")
-      .single();
+    const saved = await db.transaction(async (tx) => {
+      const insertValues: typeof profiles.$inferInsert = {
+        id: context.userId,
+        onboardingComplete: true,
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(data.age !== undefined ? { age: data.age } : {}),
+        ...(sex !== undefined ? { sex } : {}),
+        ...(consentAcceptedAt !== undefined ? { consentAcceptedAt } : {}),
+      };
 
-    if (error) throw error;
-    return saved;
+      const updateSet: Partial<typeof profiles.$inferInsert> = {
+        onboardingComplete: true,
+        ...(displayName !== undefined ? { displayName } : {}),
+        ...(data.age !== undefined ? { age: data.age } : {}),
+        ...(sex !== undefined ? { sex } : {}),
+        ...(consentAcceptedAt !== undefined ? { consentAcceptedAt } : {}),
+      };
+
+      const [row] = await tx
+        .insert(profiles)
+        .values(insertValues)
+        .onConflictDoUpdate({
+          target: profiles.id,
+          set: updateSet,
+        })
+        .returning();
+
+      if (displayName) {
+        await tx.update(users).set({ name: displayName }).where(eq(users.id, context.userId));
+      }
+
+      await tx.insert(auditLog).values({
+        userId: context.userId,
+        action: "profile_updated",
+        meta: {
+          consentUpdated: data.consent_accepted !== undefined,
+        },
+      });
+
+      return row;
+    });
+
+    return toProfileRecord(saved);
   });
 
 export const exportAllUserData = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .handler(async ({ context }) => {
-    const [profileRes, sessionsRes, messagesRes, appointmentsRes, labsRes, medsRes] =
+    const [[profileRow], sessionsRows, messagesRows, appointmentsRows, labsRows, medsRows] =
       await Promise.all([
-        context.supabase.from("profiles").select("*").eq("id", context.userId).maybeSingle(),
-        context.supabase.from("chat_sessions").select("*").eq("user_id", context.userId),
-        context.supabase.from("chat_messages").select("*").eq("user_id", context.userId),
-        context.supabase.from("appointments").select("*").eq("user_id", context.userId),
-        context.supabase.from("lab_results").select("*").eq("user_id", context.userId),
-        context.supabase.from("medication_lookups").select("*").eq("user_id", context.userId),
+        db.select().from(profiles).where(eq(profiles.id, context.userId)).limit(1),
+        db
+          .select()
+          .from(chatSessions)
+          .where(eq(chatSessions.userId, context.userId))
+          .orderBy(desc(chatSessions.updatedAt)),
+        db.select().from(chatMessages).where(eq(chatMessages.userId, context.userId)),
+        db.select().from(appointments).where(eq(appointments.userId, context.userId)),
+        db
+          .select()
+          .from(labResults)
+          .where(eq(labResults.userId, context.userId))
+          .orderBy(desc(labResults.createdAt)),
+        db
+          .select()
+          .from(medicationLookups)
+          .where(eq(medicationLookups.userId, context.userId))
+          .orderBy(desc(medicationLookups.createdAt)),
       ]);
+
+    await db.insert(auditLog).values({
+      userId: context.userId,
+      action: "data_exported",
+      meta: {
+        sessionCount: sessionsRows.length,
+        appointmentCount: appointmentsRows.length,
+        labCount: labsRows.length,
+        medicationCount: medsRows.length,
+      },
+    });
 
     return {
       exportedAt: new Date().toISOString(),
       account: {
         id: context.userId,
         email: context.userEmail,
+        name: context.user.name,
       },
-      profile: profileRes.data ?? null,
-      chatSessions: sessionsRes.data ?? [],
-      chatMessages: messagesRes.data ?? [],
-      appointments: appointmentsRes.data ?? [],
-      labResults: labsRes.data ?? [],
-      medicationLookups: medsRes.data ?? [],
+      profile: profileRow ? toProfileRecord(profileRow) : null,
+      chatSessions: sessionsRows.map((s) => ({
+        id: s.id,
+        title: s.title,
+        topic: s.topic,
+        created_at: s.createdAt.toISOString(),
+        updated_at: s.updatedAt.toISOString(),
+      })),
+      chatMessages: messagesRows.map((m) => ({
+        id: m.id,
+        session_id: m.sessionId,
+        role: m.role,
+        content: m.content,
+        structured: m.structured,
+        severity: m.severity,
+        created_at: m.createdAt.toISOString(),
+      })),
+      appointments: appointmentsRows.map((a) => ({
+        id: a.id,
+        title: a.title,
+        clinician: a.clinician,
+        scheduled_for: a.scheduledFor ? a.scheduledFor.toISOString() : null,
+        reason: a.reason,
+        questions: a.questions,
+        notes: a.notes,
+        created_at: a.createdAt.toISOString(),
+        updated_at: a.updatedAt.toISOString(),
+      })),
+      labResults: labsRows.map((l) => ({
+        id: l.id,
+        label: l.label,
+        raw_input: l.rawInput,
+        explanation: l.explanation,
+        created_at: l.createdAt.toISOString(),
+      })),
+      medicationLookups: medsRows.map((m) => ({
+        id: m.id,
+        medication: m.medication,
+        info: m.info,
+        created_at: m.createdAt.toISOString(),
+      })),
     };
   });
 
 export const deleteUserHealthData = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => z.object({ deleteAccount: z.boolean().default(false) }).parse(d))
   .handler(async ({ data, context }) => {
-    // Delete user-owned health records via RLS-authenticated client
-    const tables = [
-      "chat_messages",
-      "chat_sessions",
-      "appointments",
-      "lab_results",
-      "medication_lookups",
-    ] as const;
-
-    for (const table of tables) {
-      const { error } = await context.supabase.from(table).delete().eq("user_id", context.userId);
-      if (error) throw error;
-    }
-
-    await context.supabase
-      .from("profiles")
-      .update({
-        age: null,
-        sex: null,
-        consent_accepted_at: null,
-      })
-      .eq("id", context.userId);
-
     if (data.deleteAccount) {
-      const { isSupabaseAdminConfigured, supabaseAdmin } =
-        await import("@/integrations/supabase/client.server");
-      if (!isSupabaseAdminConfigured()) {
-        return {
-          healthDataDeleted: true,
-          accountDeleted: false,
-          message:
-            "All saved health records were deleted. Complete auth account removal requires SUPABASE_SERVICE_ROLE_KEY to be configured on the server.",
-        };
+      const request = getRequest();
+      if (request?.headers) {
+        try {
+          await auth.api.signOut({ headers: request.headers });
+        } catch {
+          // Best-effort cookie clearing before user record removal
+        }
       }
-      const { error: adminErr } = await supabaseAdmin.auth.admin.deleteUser(context.userId);
-      if (adminErr) throw adminErr;
+
+      await db.transaction(async (tx) => {
+        await tx.insert(auditLog).values({
+          userId: context.userId,
+          action: "account_deleted",
+          meta: { selfService: true },
+        });
+        await tx.delete(users).where(eq(users.id, context.userId));
+      });
+
       return {
         healthDataDeleted: true,
         accountDeleted: true,
         message: "Your account and all associated health records have been permanently deleted.",
       };
     }
+
+    await db.transaction(async (tx) => {
+      await tx.delete(chatMessages).where(eq(chatMessages.userId, context.userId));
+      await tx.delete(chatSessions).where(eq(chatSessions.userId, context.userId));
+      await tx.delete(appointments).where(eq(appointments.userId, context.userId));
+      await tx.delete(labResults).where(eq(labResults.userId, context.userId));
+      await tx.delete(medicationLookups).where(eq(medicationLookups.userId, context.userId));
+
+      await tx
+        .update(profiles)
+        .set({
+          age: null,
+          sex: null,
+          consentAcceptedAt: null,
+        })
+        .where(eq(profiles.id, context.userId));
+
+      await tx.insert(auditLog).values({
+        userId: context.userId,
+        action: "health_data_deleted",
+        meta: { selfService: true },
+      });
+    });
 
     return {
       healthDataDeleted: true,

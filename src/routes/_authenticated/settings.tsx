@@ -2,7 +2,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
-import { supabase } from "@/integrations/supabase/client";
+import { authClient } from "@/lib/auth-client";
 import {
   deleteUserHealthData,
   exportAllUserData,
@@ -84,7 +84,10 @@ function SettingsPage() {
       setConfirmDeleteText("");
       qc.invalidateQueries();
       if (res.accountDeleted) {
-        await supabase.auth.signOut({ scope: "local" });
+        await qc.cancelQueries();
+        qc.clear();
+        await authClient.signOut().catch(() => undefined);
+        await authClient.getSession({ query: { disableCookieCache: true } }).catch(() => undefined);
         navigate({ to: "/auth", search: { mode: "signin" }, replace: true });
       }
     },
@@ -115,7 +118,7 @@ function SettingsPage() {
   async function handleSignOut() {
     await qc.cancelQueries();
     qc.clear();
-    await supabase.auth.signOut();
+    await authClient.signOut();
     navigate({ to: "/auth", search: { mode: "signin" }, replace: true });
   }
 

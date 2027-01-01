@@ -1,7 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import type { Database } from "@/integrations/supabase/types";
+import { db } from "@/db";
+import { appointments } from "@/db/schema";
+import { requireAuth } from "@/lib/auth-middleware";
 
 export type AppointmentNotesPayload = {
   concerns?: string;
@@ -33,6 +35,29 @@ export function parseAppointmentNotes(raw: string | null): AppointmentNotesPaylo
     return { summary: raw };
   }
   return {};
+}
+
+function toAppointmentRecord(row: typeof appointments.$inferSelect): AppointmentRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    clinician: row.clinician,
+    scheduled_for: row.scheduledFor ? row.scheduledFor.toISOString() : null,
+    reason: row.reason,
+    questions: Array.isArray(row.questions) ? row.questions.map(String) : [],
+    details: parseAppointmentNotes(row.notes),
+    created_at: row.createdAt.toISOString(),
+    updated_at: row.updatedAt.toISOString(),
+  };
+}
+
+function parseScheduledDate(raw: string | null | undefined): Date | null {
+  if (!raw || !raw.trim()) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error("Please enter a valid appointment date and time.");
+  }
+  return parsed;
 }
 
 const detailsSchema = z.object({
@@ -109,108 +134,94 @@ function buildFallbackSummary(a: {
 }
 
 export const listAppointments = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("appointments")
-      .select("id,title,clinician,scheduled_for,reason,questions,notes,created_at,updated_at")
-      .eq("user_id", context.userId)
-      .order("scheduled_for", { ascending: true, nullsFirst: false });
-    if (error) throw error;
+    const rows = await db
+      .select()
+      .from(appointments)
+      .where(eq(appointments.userId, context.userId))
+      .orderBy(sql`${appointments.scheduledFor} ASC NULLS LAST`);
 
-    return (data ?? []).map((row) => ({
-      id: row.id,
-      title: row.title,
-      clinician: row.clinician,
-      scheduled_for: row.scheduled_for,
-      reason: row.reason,
-      questions: Array.isArray(row.questions) ? row.questions.map(String) : [],
-      details: parseAppointmentNotes(row.notes),
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-    })) as AppointmentRecord[];
+    return rows.map(toAppointmentRecord);
   });
 
 export const createAppointment = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => createAppointmentSchema.parse(d))
   .handler(async ({ data, context }) => {
-    const { data: inserted, error } = await context.supabase
-      .from("appointments")
-      .insert({
-        user_id: context.userId,
+    const scheduledDate = parseScheduledDate(data.scheduledFor);
+
+    const [inserted] = await db
+      .insert(appointments)
+      .values({
+        userId: context.userId,
         title: data.title,
         clinician: data.clinician || null,
-        scheduled_for: data.scheduledFor ? new Date(data.scheduledFor).toISOString() : null,
+        scheduledFor: scheduledDate,
         reason: data.reason || null,
         notes: JSON.stringify(data.details),
         questions: [],
       })
-      .select("id,title,clinician,scheduled_for,reason,questions,notes,created_at,updated_at")
-      .single();
+      .returning();
 
-    if (error) throw error;
-    return {
-      ...inserted,
-      questions: [],
-      details: parseAppointmentNotes(inserted.notes),
-    } as AppointmentRecord;
+    return toAppointmentRecord(inserted);
   });
 
 export const updateAppointment = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => updateAppointmentSchema.parse(d))
   .handler(async ({ data, context }) => {
-    const patch: Database["public"]["Tables"]["appointments"]["Update"] = {};
+    const patch: Partial<typeof appointments.$inferInsert> = {};
     if (data.title !== undefined) patch.title = data.title;
     if (data.clinician !== undefined) patch.clinician = data.clinician || null;
     if (data.scheduledFor !== undefined) {
-      patch.scheduled_for = data.scheduledFor ? new Date(data.scheduledFor).toISOString() : null;
+      patch.scheduledFor = parseScheduledDate(data.scheduledFor);
     }
     if (data.reason !== undefined) patch.reason = data.reason || null;
     if (data.questions !== undefined) patch.questions = data.questions;
     if (data.details !== undefined) patch.notes = JSON.stringify(data.details);
 
-    const { data: updated, error } = await context.supabase
-      .from("appointments")
-      .update(patch)
-      .eq("id", data.id)
-      .eq("user_id", context.userId)
-      .select("id,title,clinician,scheduled_for,reason,questions,notes,created_at,updated_at")
-      .single();
+    const [updated] = await db
+      .update(appointments)
+      .set(patch)
+      .where(and(eq(appointments.id, data.id), eq(appointments.userId, context.userId)))
+      .returning();
 
-    if (error) throw error;
-    return {
-      ...updated,
-      questions: Array.isArray(updated.questions) ? updated.questions.map(String) : [],
-      details: parseAppointmentNotes(updated.notes),
-    } as AppointmentRecord;
+    if (!updated) {
+      throw new Error("Appointment not found or access denied.");
+    }
+
+    return toAppointmentRecord(updated);
   });
 
 export const deleteAppointment = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
-    const { error } = await context.supabase
-      .from("appointments")
-      .delete()
-      .eq("id", data.id)
-      .eq("user_id", context.userId);
-    if (error) throw error;
+    const deleted = await db
+      .delete(appointments)
+      .where(and(eq(appointments.id, data.id), eq(appointments.userId, context.userId)))
+      .returning({ id: appointments.id });
+
+    if (deleted.length === 0) {
+      throw new Error("Appointment not found or access denied.");
+    }
     return { deleted: true };
   });
 
 export const generateAppointmentPrep = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
-    const { data: row, error } = await context.supabase
-      .from("appointments")
-      .select("id,title,clinician,scheduled_for,reason,questions,notes,created_at,updated_at")
-      .eq("id", data.id)
-      .eq("user_id", context.userId)
-      .single();
-    if (error || !row) throw new Error("Appointment not found.");
+    const [row] = await db
+      .select()
+      .from(appointments)
+      .where(and(eq(appointments.id, data.id), eq(appointments.userId, context.userId)))
+      .limit(1);
+
+    if (!row) {
+      throw new Error("Appointment not found.");
+    }
 
     const details = parseAppointmentNotes(row.notes);
     const { getConfiguredAiProvider, callMedicalEducationAI, enforceRateLimit } =
@@ -221,7 +232,7 @@ export const generateAppointmentPrep = createServerFn({ method: "POST" })
     const fallback = buildFallbackSummary({
       title: row.title,
       clinician: row.clinician,
-      scheduled_for: row.scheduled_for,
+      scheduled_for: row.scheduledFor ? row.scheduledFor.toISOString() : null,
       reason: row.reason,
       details,
     });
@@ -263,21 +274,18 @@ Lab notes: ${details.labNotes || "Not specified"}`,
     }
 
     const updatedDetails: AppointmentNotesPayload = { ...details, summary };
-    const { data: saved, error: saveErr } = await context.supabase
-      .from("appointments")
-      .update({
+    const [saved] = await db
+      .update(appointments)
+      .set({
         notes: JSON.stringify(updatedDetails),
         questions,
       })
-      .eq("id", row.id)
-      .eq("user_id", context.userId)
-      .select("id,title,clinician,scheduled_for,reason,questions,notes,created_at,updated_at")
-      .single();
+      .where(and(eq(appointments.id, row.id), eq(appointments.userId, context.userId)))
+      .returning();
 
-    if (saveErr) throw saveErr;
-    return {
-      ...saved,
-      questions: Array.isArray(saved.questions) ? saved.questions.map(String) : [],
-      details: parseAppointmentNotes(saved.notes),
-    } as AppointmentRecord;
+    if (!saved) {
+      throw new Error("Appointment not found or access denied.");
+    }
+
+    return toAppointmentRecord(saved);
   });

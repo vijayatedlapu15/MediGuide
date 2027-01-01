@@ -12,6 +12,10 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 
+// ============ JSONB SERIALIZABLE TYPE ============
+export type JsonValue =
+  string | number | boolean | null | { [key: string]: JsonValue | undefined } | JsonValue[];
+
 // ============ ENUMS ============
 export const appRoleEnum = pgEnum("app_role", ["user", "clinician", "admin"]);
 export const chatRoleEnum = pgEnum("chat_role", ["user", "assistant", "system"]);
@@ -135,7 +139,7 @@ export const chatMessages = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     role: chatRoleEnum("role").notNull(),
     content: text("content").notNull(),
-    structured: jsonb("structured"),
+    structured: jsonb("structured").$type<JsonValue>(),
     severity: severityEnum("severity"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -154,6 +158,7 @@ export const appointments = pgTable(
     scheduledFor: timestamp("scheduled_for", { withTimezone: true }),
     reason: text("reason"),
     questions: jsonb("questions")
+      .$type<string[]>()
       .notNull()
       .default(sql`'[]'::jsonb`),
     notes: text("notes"),
@@ -172,7 +177,7 @@ export const labResults = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     label: text("label").notNull(),
     rawInput: text("raw_input").notNull(),
-    explanation: jsonb("explanation"),
+    explanation: jsonb("explanation").$type<JsonValue>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("lab_results_user_created_idx").on(t.userId, desc(t.createdAt))],
@@ -186,7 +191,7 @@ export const medicationLookups = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     medication: text("medication").notNull(),
-    info: jsonb("info"),
+    info: jsonb("info").$type<JsonValue>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("medication_lookups_user_created_idx").on(t.userId, desc(t.createdAt))],
@@ -196,7 +201,7 @@ export const auditLog = pgTable("audit_log", {
   id: uuid("id").defaultRandom().primaryKey(),
   userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
   action: text("action").notNull(),
-  meta: jsonb("meta"),
+  meta: jsonb("meta").$type<JsonValue>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

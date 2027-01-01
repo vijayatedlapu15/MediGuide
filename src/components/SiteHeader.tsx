@@ -1,7 +1,8 @@
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Logo } from "./Logo";
-import { supabase } from "@/integrations/supabase/client";
+import { authClient } from "@/lib/auth-client";
 import { Menu, X } from "lucide-react";
 
 const NAV = [
@@ -13,25 +14,15 @@ const NAV = [
 
 export function SiteHeader() {
   const navigate = useNavigate();
-  const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const qc = useQueryClient();
+  const { data: sessionData, isPending } = authClient.useSession();
+  const signedIn = isPending ? null : Boolean(sessionData?.user);
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    supabase.auth.getUser().then(({ data, error }) => {
-      if (active) setSignedIn(!!data.user && !error);
-    });
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => {
-      if (active) setSignedIn(!!s?.user);
-    });
-    return () => {
-      active = false;
-      sub.subscription.unsubscribe();
-    };
-  }, []);
-
   async function signOut() {
-    await supabase.auth.signOut();
+    await qc.cancelQueries();
+    qc.clear();
+    await authClient.signOut();
     setMobileOpen(false);
     navigate({ to: "/", replace: true });
   }

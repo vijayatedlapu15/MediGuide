@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { supabase } from "@/integrations/supabase/client";
+import { useQuery } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
+import { authClient } from "@/lib/auth-client";
+import { getAuthCapabilities } from "@/lib/admin.functions";
 import { toast } from "sonner";
 import { AlertCircle, CheckCircle2, Eye, EyeOff, Loader2, MailCheck } from "lucide-react";
 
@@ -18,6 +21,13 @@ export function AuthCard({
   onModeChange,
 }: AuthCardProps) {
   const navigate = useNavigate();
+  const getCapabilitiesFn = useServerFn(getAuthCapabilities);
+  const { data: capabilities } = useQuery({
+    queryKey: ["auth_capabilities"],
+    queryFn: () => getCapabilitiesFn(),
+    staleTime: 5 * 60 * 1000,
+  });
+
   const [mode, setMode] = useState<"signin" | "signup">(initialMode);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -44,19 +54,18 @@ export function AuthCard({
   }
 
   async function handleResendVerification() {
-    const targetEmail = (needsVerificationEmail ?? email).trim();
+    const targetEmail = (needsVerificationEmail ?? email).trim().toLowerCase();
     if (!EMAIL_RE.test(targetEmail)) return;
     setResending(true);
     setErrorMsg(null);
     try {
-      const { error } = await supabase.auth.resend({
-        type: "signup",
+      const { error } = await authClient.sendVerificationEmail({
         email: targetEmail,
-        options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback`,
-        },
+        callbackURL: `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeRedirect)}`,
       });
-      if (error) throw error;
+      if (error) {
+        throw new Error(error.message || "Could not resend verification email");
+      }
       const msg = `Verification email resent to ${targetEmail}. Please check your inbox and spam folder.`;
       setInfoMsg(msg);
       toast.success("Verification email resent");
@@ -102,71 +111,80 @@ export function AuthCard({
     try {
       if (mode === "signup") {
         const displayName = name.trim() || trimmedEmail.split("@")[0];
-        const { data, error } = await supabase.auth.signUp({
+        const { data, error } = await authClient.signUp.email({
           email: trimmedEmail,
           password,
-          options: {
-            emailRedirectTo: `${window.location.origin}/auth/callback`,
-            data: { display_name: displayName },
-          },
+          name: displayName,
+          callbackURL: `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeRedirect)}`,
         });
+
         if (error) {
+          const code = error.code ?? "";
+          const lower = (error.message ?? "").toLowerCase();
           if (
-            error.message.toLowerCase().includes("already registered") ||
-            error.message.toLowerCase().includes("already exists")
+            code === "USER_ALREADY_EXISTS" ||
+            code === "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL" ||
+            lower.includes("already exists") ||
+            lower.includes("already registered")
           ) {
             throw new Error(
               "An account with this email already exists. Please sign in or reset your password.",
             );
           }
-          throw error;
+          throw new Error(error.message || "Could not create your account. Please try again.");
         }
 
-        // Supabase returns an empty identities array for existing confirmed users when signup protection is on
-        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-          setErrorMsg(
-            "An account with this email already exists. Please sign in or reset your password.",
-          );
-          return;
-        }
-
-        if (data.session) {
+        if (data?.token) {
+          await authClient.getSession({ query: { disableCookieCache: true } });
           toast.success("Welcome to MediGuide AI!");
           navigate({ to: safeRedirect, replace: true });
           return;
         }
 
-        // Email confirmation is enabled on the Supabase project
         setNeedsVerificationEmail(trimmedEmail);
         setInfoMsg(
           `Account created! We sent a verification link to ${trimmedEmail}. Please confirm your email before signing in.`,
         );
         toast.success("Account created — check your email to verify your address.");
       } else {
-        const { data, error } = await supabase.auth.signInWithPassword({
+        const { data, error } = await authClient.signIn.email({
           email: trimmedEmail,
           password,
+          rememberMe: true,
         });
+
         if (error) {
-          const lower = error.message.toLowerCase();
-          if (lower.includes("email not confirmed")) {
+          const code = error.code ?? "";
+          const lower = (error.message ?? "").toLowerCase();
+          if (
+            code === "EMAIL_NOT_VERIFIED" ||
+            error.status === 403 ||
+            lower.includes("email not verified") ||
+            lower.includes("verify your email")
+          ) {
             setNeedsVerificationEmail(trimmedEmail);
             throw new Error(
               "Your email address has not been confirmed yet. Please check your inbox or resend the verification email below.",
             );
           }
-          if (lower.includes("invalid login credentials")) {
+          if (
+            code === "INVALID_EMAIL_OR_PASSWORD" ||
+            error.status === 401 ||
+            lower.includes("invalid email or password") ||
+            lower.includes("invalid password")
+          ) {
             throw new Error(
               "Invalid email or password. Please check your credentials and try again.",
             );
           }
-          throw error;
+          throw new Error(error.message || "Sign in failed. Please try again.");
         }
 
-        if (!data.session) {
+        if (!data?.user) {
           throw new Error("Sign in completed without an active session. Please try again.");
         }
 
+        await authClient.getSession({ query: { disableCookieCache: true } });
         toast.success("Signed in successfully");
         navigate({ to: safeRedirect, replace: true });
       }
@@ -182,20 +200,30 @@ export function AuthCard({
   async function handleGoogle() {
     setErrorMsg(null);
     setInfoMsg(null);
+
+    if (capabilities && !capabilities.googleOAuthEnabled) {
+      const msg =
+        "Google sign-in is not currently configured on the server. Please sign in with email and password.";
+      setErrorMsg(msg);
+      toast.error(msg);
+      return;
+    }
+
     setLoading(true);
     try {
-      const callbackUrl = `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeRedirect)}`;
-      const { error } = await supabase.auth.signInWithOAuth({
+      const { error } = await authClient.signIn.social({
         provider: "google",
-        options: {
-          redirectTo: callbackUrl,
-        },
+        callbackURL: `${window.location.origin}${safeRedirect}`,
+        errorCallbackURL: `${window.location.origin}/auth/callback`,
       });
-      if (error) throw error;
+      if (error) {
+        throw new Error(error.message || "Google sign-in failed");
+      }
     } catch (err) {
       const raw = err instanceof Error ? err.message : "Google sign-in failed";
+      const lower = raw.toLowerCase();
       const friendly =
-        raw.toLowerCase().includes("provider") || raw.toLowerCase().includes("not enabled")
+        lower.includes("provider") || lower.includes("not found") || lower.includes("not enabled")
           ? "Google sign-in is not currently enabled on the authentication server. Please sign in with email and password."
           : raw;
       setErrorMsg(friendly);

@@ -6,7 +6,7 @@ AI-powered healthcare education and appointment preparation platform.
 
 ## Key Features
 
-- **Authentication & Privacy Controls:** Email/password registration and login, duplicate-account detection, email confirmation & resend support, forgot-password & password-reset flows, Google OAuth support, protected routes, JSON data export, and full health-data deletion.
+- **Authentication & Privacy Controls:** Email/password registration and login via Better Auth, duplicate-account detection, Resend-backed email verification & password reset flows, Google OAuth support, HTTP-only session cookies, protected routes, JSON data export, and full account/health-data deletion.
 - **AI Health Assistant:** Natural-language educational Q&A backed by server-side AI API calls (`GEMINI_API_KEY` or `OPENAI_API_KEY`), structured responses, plain-language explanations, safety triage, emergency red-flag detection, and persistent conversation history.
 - **Guided Symptom Information:** Multi-step symptom intake wizard covering symptom selection, duration, severity, associated symptoms, and immediate emergency warning-sign escalation.
 - **Medication Information:** Searches official U.S. FDA Drug Label (OpenFDA) and NLM RxNorm data for uses, side effects, precautions, and potential interactions, with lookup history and zero fabricated facts.
@@ -17,7 +17,8 @@ AI-powered healthcare education and appointment preparation platform.
 
 - **Framework:** React 19, TypeScript, TanStack Start & TanStack Router, TanStack Query
 - **Styling:** Tailwind CSS v4, Radix UI / Lucide Icons, Sonner
-- **Backend & Database:** TanStack Start Server Functions, Nitro, Supabase Auth & PostgreSQL (with Row-Level Security)
+- **Authentication & Database:** Better Auth (HTTP-only session cookies, legacy bcrypt + scrypt verification), Drizzle ORM, Neon Serverless PostgreSQL
+- **Transactional Email:** Resend
 - **Document & PDF Processing:** `pdfjs-dist`, `tesseract.js` (OCR), `jspdf` (PDF generation)
 - **External Medical References:** OpenFDA Drug Label API, NLM RxNorm API, Google Gemini / OpenAI-compatible AI APIs
 
@@ -36,7 +37,13 @@ AI-powered healthcare education and appointment preparation platform.
    cp .env.example .env
    ```
 
-3. **Run the development server:**
+3. **Apply Drizzle database migrations (against your Neon branch):**
+
+   ```bash
+   npx drizzle-kit migrate
+   ```
+
+4. **Run the development server:**
 
    ```bash
    npm run dev
@@ -44,41 +51,41 @@ AI-powered healthcare education and appointment preparation platform.
 
    Open [http://localhost:3000](http://localhost:3000) in your browser.
 
-4. **Type-check, lint, and production build:**
+5. **Type-check, lint, test, and production build:**
    ```bash
-   npx tsc --noEmit
+   npm run typecheck
    npm run lint
+   npm test
    npm run build
    ```
 
 ## Environment Variables
 
-| Variable                        | Scope             | Description                                                          |
-| ------------------------------- | ----------------- | -------------------------------------------------------------------- |
-| `SUPABASE_PROJECT_ID`           | Server            | Supabase project reference ID                                        |
-| `SUPABASE_URL`                  | Server            | Supabase project URL (`https://<id>.supabase.co`)                    |
-| `SUPABASE_PUBLISHABLE_KEY`      | Server            | Supabase anon / publishable key                                      |
-| `SUPABASE_SERVICE_ROLE_KEY`     | Server (optional) | Required only for full auth-user deletion and admin audit operations |
-| `VITE_SUPABASE_PROJECT_ID`      | Client            | Public Supabase project ID                                           |
-| `VITE_SUPABASE_URL`             | Client            | Public Supabase project URL                                          |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Client            | Public Supabase anon / publishable key                               |
-| `GEMINI_API_KEY`                | Server            | Google Gemini API key for AI Assistant (or use `OPENAI_API_KEY`)     |
-| `GEMINI_MODEL`                  | Server (optional) | Defaults to `gemini-2.5-flash`                                       |
-| `OPENAI_API_KEY`                | Server (optional) | OpenAI-compatible API key (fallback if `GEMINI_API_KEY` is unset)    |
-| `OPENAI_BASE_URL`               | Server (optional) | Defaults to `https://api.openai.com/v1`                              |
-| `OPENAI_MODEL`                  | Server (optional) | Defaults to `gpt-4o-mini`                                            |
-| `VITE_APP_URL`                  | Public (optional) | Canonical site URL for `sitemap.xml`                                 |
+| Variable                | Scope             | Description                                                             |
+| ----------------------- | ----------------- | ----------------------------------------------------------------------- |
+| `DATABASE_URL`          | Server            | Neon PostgreSQL pooled connection string (`-pooler...sslmode=require`)  |
+| `DATABASE_URL_UNPOOLED` | Server / CLI      | Neon PostgreSQL direct connection string (used for Drizzle migrations)  |
+| `BETTER_AUTH_SECRET`    | Server            | 32+ byte random secret for Better Auth session signing & encryption     |
+| `BETTER_AUTH_URL`       | Server            | Canonical app origin (`http://localhost:3000` locally, HTTPS in prod)   |
+| `VITE_BETTER_AUTH_URL`  | Client (optional) | Optional explicit Better Auth base URL (defaults to current origin)     |
+| `RESEND_API_KEY`        | Server            | Resend API key for email verification and password reset emails         |
+| `EMAIL_FROM`            | Server            | Verified sender address (e.g. `MediGuide AI <no-reply@yourdomain.com>`) |
+| `GOOGLE_CLIENT_ID`      | Server (optional) | Google OAuth 2.0 Client ID                                              |
+| `GOOGLE_CLIENT_SECRET`  | Server (optional) | Google OAuth 2.0 Client Secret                                          |
+| `GEMINI_API_KEY`        | Server            | Google Gemini API key for AI Assistant (or use `OPENAI_API_KEY`)        |
+| `GEMINI_MODEL`          | Server (optional) | Defaults to `gemini-2.5-flash`                                          |
+| `OPENAI_API_KEY`        | Server (optional) | OpenAI-compatible API key (fallback if `GEMINI_API_KEY` is unset)       |
+| `OPENAI_BASE_URL`       | Server (optional) | Defaults to `https://api.openai.com/v1`                                 |
+| `OPENAI_MODEL`          | Server (optional) | Defaults to `gpt-4o-mini`                                               |
+| `VITE_APP_URL`          | Public (optional) | Canonical site URL for `sitemap.xml` and trusted origins                |
 
-## Supabase Setup
+## Google OAuth Redirect URIs
 
-1. Apply the SQL migrations in `supabase/migrations/` to your Supabase PostgreSQL database.
-2. In **Supabase Dashboard → Authentication → URL Configuration**, set:
-   - **Site URL:** your local (`http://localhost:3000`) or production Vercel URL
-   - **Redirect URLs:** `http://localhost:3000/auth/callback`, `http://localhost:3000/reset-password`, and your production `/auth/callback` & `/reset-password` URLs.
-3. (Optional) Enable Google OAuth under **Authentication → Providers → Google** with your Google OAuth Client ID and Secret.
+When enabling Google Sign-In in Google Cloud Console, register:
 
-## Vercel Deployment
+- Local development: `http://localhost:3000/api/auth/callback/google`
+- Production: `https://<your-production-domain>/api/auth/callback/google`
 
-1. Connect the repository to Vercel.
-2. Add all required environment variables from `.env.example` in **Vercel Project Settings → Environment Variables**.
-3. Use `npm run build` as the build command (Nitro outputs the production server bundle automatically; see `vercel.json` / Nitro preset configuration).
+## Data Migration & Vercel Deployment
+
+See [docs/MIGRATION_RUNBOOK.md](docs/MIGRATION_RUNBOOK.md) for Supabase-to-Neon data migration, verification, Vercel environment configuration, cutover, and rollback procedures.

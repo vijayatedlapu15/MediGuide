@@ -1,6 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { supabase } from "@/integrations/supabase/client";
+import { authClient } from "@/lib/auth-client";
 import { AlertCircle, Loader2 } from "lucide-react";
 
 export const Route = createFileRoute("/auth/callback")({
@@ -8,6 +8,20 @@ export const Route = createFileRoute("/auth/callback")({
   head: () => ({ meta: [{ title: "Signing in — MediGuide AI" }] }),
   component: AuthCallbackPage,
 });
+
+function formatAuthError(code: string): string {
+  const normalized = code.toLowerCase();
+  if (normalized.includes("expired")) {
+    return "This authentication or verification link has expired. Please request a new one.";
+  }
+  if (normalized.includes("invalid_token") || normalized.includes("invalid")) {
+    return "This authentication or verification link is invalid. Please sign in or request a new link.";
+  }
+  if (normalized.includes("access_denied")) {
+    return "Sign-in was cancelled. You can try again below.";
+  }
+  return code;
+}
 
 function AuthCallbackPage() {
   const navigate = useNavigate();
@@ -20,7 +34,7 @@ function AuthCallbackPage() {
       const params = new URLSearchParams(window.location.search);
       const errorDesc = params.get("error_description") || params.get("error");
       if (errorDesc) {
-        if (active) setErrorMsg(errorDesc);
+        if (active) setErrorMsg(formatAuthError(errorDesc));
         return;
       }
 
@@ -30,39 +44,11 @@ function AuthCallbackPage() {
           ? nextParam
           : "/dashboard";
 
-      const code = params.get("code");
-      const tokenHash = params.get("token_hash");
-      const type = params.get("type");
-
       try {
-        if (code) {
-          const { error } = await supabase.auth.exchangeCodeForSession(code);
-          if (error) throw error;
-          if (type === "recovery") {
-            navigate({ to: "/reset-password", replace: true });
-            return;
-          }
-          navigate({ to: safeNext, replace: true });
-          return;
-        }
-
-        if (tokenHash && type) {
-          const { error } = await supabase.auth.verifyOtp({
-            token_hash: tokenHash,
-            type: type as "signup" | "recovery" | "email" | "magiclink" | "invite" | "email_change",
-          });
-          if (error) throw error;
-          if (type === "recovery") {
-            navigate({ to: "/reset-password", replace: true });
-            return;
-          }
-          navigate({ to: safeNext, replace: true });
-          return;
-        }
-
-        // Implicit/hash-fragment flow handled by detectSessionInUrl
-        const { data, error } = await supabase.auth.getUser();
-        if (error || !data.user) {
+        const { data, error } = await authClient.getSession({
+          query: { disableCookieCache: true },
+        });
+        if (error || !data?.user) {
           throw new Error("Could not complete authentication. Please sign in again.");
         }
         navigate({ to: safeNext, replace: true });

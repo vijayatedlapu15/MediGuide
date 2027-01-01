@@ -1,6 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
+import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { db } from "@/db";
+import { labResults, type JsonValue } from "@/db/schema";
+import { requireAuth } from "@/lib/auth-middleware";
 import { parseLabText, type ExtractedLabItem } from "./lab-parser";
 
 export type LabReportAnalysis = {
@@ -14,6 +17,14 @@ export type LabReportAnalysis = {
   mimeType: string | null;
   aiEnhanced: boolean;
   disclaimer: string;
+};
+
+export type LabResultRecord = {
+  id: string;
+  label: string;
+  raw_input: string;
+  explanation: JsonValue | null;
+  created_at: string;
 };
 
 const analyzeLabSchema = z.object({
@@ -39,7 +50,7 @@ const analyzeLabSchema = z.object({
 });
 
 export const analyzeLabReport = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => analyzeLabSchema.parse(d))
   .handler(async ({ data, context }) => {
     const { enforceRateLimit, getConfiguredAiProvider, callMedicalEducationAI } =
@@ -113,43 +124,55 @@ STRICT RULES:
         "Educational only. MediGuide AI never invents missing lab values, units, or reference ranges. Always confirm results with your ordering clinician.",
     };
 
-    const { data: saved, error } = await context.supabase
-      .from("lab_results")
-      .insert({
-        user_id: context.userId,
+    const [saved] = await db
+      .insert(labResults)
+      .values({
+        userId: context.userId,
         label: data.label,
-        raw_input: data.rawText.slice(0, 20000),
-        explanation: analysis as unknown as never,
+        rawInput: data.rawText.slice(0, 20000),
+        explanation: analysis as unknown as JsonValue,
       })
-      .select("id,label,raw_input,explanation,created_at")
-      .single();
+      .returning();
 
-    if (error) throw error;
-    return saved;
+    return {
+      id: saved.id,
+      label: saved.label,
+      raw_input: saved.rawInput,
+      explanation: saved.explanation,
+      created_at: saved.createdAt.toISOString(),
+    } satisfies LabResultRecord;
   });
 
 export const listLabResults = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await context.supabase
-      .from("lab_results")
-      .select("id,label,raw_input,explanation,created_at")
-      .eq("user_id", context.userId)
-      .order("created_at", { ascending: false })
+    const rows = await db
+      .select()
+      .from(labResults)
+      .where(eq(labResults.userId, context.userId))
+      .orderBy(desc(labResults.createdAt))
       .limit(30);
-    if (error) throw error;
-    return data ?? [];
+
+    return rows.map((r): LabResultRecord => ({
+      id: r.id,
+      label: r.label,
+      raw_input: r.rawInput,
+      explanation: r.explanation,
+      created_at: r.createdAt.toISOString(),
+    }));
   });
 
 export const deleteLabResult = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireAuth])
   .validator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
-    const { error } = await context.supabase
-      .from("lab_results")
-      .delete()
-      .eq("id", data.id)
-      .eq("user_id", context.userId);
-    if (error) throw error;
+    const deleted = await db
+      .delete(labResults)
+      .where(and(eq(labResults.id, data.id), eq(labResults.userId, context.userId)))
+      .returning({ id: labResults.id });
+
+    if (deleted.length === 0) {
+      throw new Error("Lab report not found or access denied.");
+    }
     return { deleted: true };
   });

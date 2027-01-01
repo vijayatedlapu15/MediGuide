@@ -8,7 +8,9 @@ import {
 } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import { useServerFn } from "@tanstack/react-start";
+import { authClient } from "@/lib/auth-client";
+import { getMyRoles } from "@/lib/admin.functions";
 import { Logo } from "@/components/Logo";
 import {
   LayoutDashboard,
@@ -25,8 +27,10 @@ import {
 export const Route = createFileRoute("/_authenticated")({
   ssr: false,
   beforeLoad: async ({ location }) => {
-    const { data, error } = await supabase.auth.getUser();
-    if (error || !data.user) {
+    const { data, error } = await authClient.getSession({
+      query: { disableCookieCache: true },
+    });
+    if (error || !data?.user) {
       throw redirect({
         to: "/auth",
         search: {
@@ -54,32 +58,28 @@ function AuthedLayout() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const getMyRolesFn = useServerFn(getMyRoles);
+  const { data: sessionData, isPending: sessionPending } = authClient.useSession();
 
-  const { data: isAdmin } = useQuery({
-    queryKey: ["is_admin"],
-    queryFn: async () => {
-      const { data: u } = await supabase.auth.getUser();
-      if (!u.user) return false;
-      const { data } = await supabase.from("user_roles").select("role").eq("user_id", u.user.id);
-      return (data ?? []).some((r) => r.role === "admin");
-    },
+  const { data: roleInfo } = useQuery({
+    queryKey: ["my_roles", sessionData?.user?.id],
+    enabled: Boolean(sessionData?.user?.id),
+    queryFn: () => getMyRolesFn(),
   });
+  const isAdmin = roleInfo?.isAdmin ?? false;
 
   useEffect(() => {
-    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "SIGNED_OUT" || !session) {
-        qc.cancelQueries();
-        qc.clear();
-        navigate({ to: "/auth", search: { mode: "signin" }, replace: true });
-      }
-    });
-    return () => sub.subscription.unsubscribe();
-  }, [navigate, qc]);
+    if (!sessionPending && !sessionData?.user) {
+      qc.cancelQueries();
+      qc.clear();
+      navigate({ to: "/auth", search: { mode: "signin" }, replace: true });
+    }
+  }, [sessionPending, sessionData, navigate, qc]);
 
   async function signOut() {
     await qc.cancelQueries();
     qc.clear();
-    await supabase.auth.signOut();
+    await authClient.signOut();
     navigate({ to: "/auth", search: { mode: "signin" }, replace: true });
   }
 
