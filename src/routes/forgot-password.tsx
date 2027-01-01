@@ -1,6 +1,9 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { authClient } from "@/lib/auth-client";
+import { getAuthCapabilities } from "@/lib/admin.functions";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { Disclaimer } from "@/components/Disclaimer";
@@ -23,6 +26,12 @@ export const Route = createFileRoute("/forgot-password")({
 });
 
 function ForgotPasswordPage() {
+  const getCapabilitiesFn = useServerFn(getAuthCapabilities);
+  const { data: capabilities } = useQuery({
+    queryKey: ["auth_capabilities"],
+    queryFn: () => getCapabilitiesFn(),
+    staleTime: 5 * 60 * 1000,
+  });
   const [email, setEmail] = useState("");
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -34,6 +43,14 @@ function ForgotPasswordPage() {
     const trimmed = email.trim().toLowerCase();
     if (!EMAIL_RE.test(trimmed)) {
       setErrorMsg("Please enter a valid email address.");
+      return;
+    }
+
+    if (capabilities && !capabilities.emailConfigured) {
+      const msg =
+        "Password reset emails cannot be sent because Resend email delivery is not configured on the server yet.";
+      setErrorMsg(msg);
+      toast.error(msg);
       return;
     }
 
@@ -66,6 +83,20 @@ function ForgotPasswordPage() {
           <p className="mt-1.5 text-sm text-muted-foreground">
             Enter your account email and we'll send you a secure link to choose a new password.
           </p>
+
+          {capabilities && !capabilities.emailConfigured && !errorMsg && (
+            <div
+              role="status"
+              className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-900 dark:text-amber-200"
+            >
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />
+              <span>
+                Email delivery is not configured on this server yet (missing{" "}
+                <code className="font-mono text-xs">RESEND_API_KEY</code> /{" "}
+                <code className="font-mono text-xs">EMAIL_FROM</code>).
+              </span>
+            </div>
+          )}
 
           {errorMsg && (
             <div

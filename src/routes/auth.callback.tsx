@@ -14,13 +14,22 @@ function formatAuthError(code: string): string {
   if (normalized.includes("expired")) {
     return "This authentication or verification link has expired. Please request a new one.";
   }
+  if (normalized.includes("unable_to_link_account") || normalized.includes("account_not_linked")) {
+    return "We could not link this Google sign-in automatically. Please sign in with your verified email and password first.";
+  }
+  if (normalized.includes("state_mismatch") || normalized.includes("invalid_callback")) {
+    return "The sign-in callback check expired or did not match. Please try signing in again.";
+  }
+  if (normalized.includes("email_not_verified")) {
+    return "Please verify your email address before signing in.";
+  }
   if (normalized.includes("invalid_token") || normalized.includes("invalid")) {
     return "This authentication or verification link is invalid. Please sign in or request a new link.";
   }
   if (normalized.includes("access_denied")) {
     return "Sign-in was cancelled. You can try again below.";
   }
-  return code;
+  return "Authentication could not be completed. Please try signing in again.";
 }
 
 function AuthCallbackPage() {

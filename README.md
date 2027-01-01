@@ -70,6 +70,7 @@ AI-powered healthcare education and appointment preparation platform.
 | `VITE_BETTER_AUTH_URL`  | Client (optional) | Optional explicit Better Auth base URL (defaults to current origin)     |
 | `RESEND_API_KEY`        | Server            | Resend API key for email verification and password reset emails         |
 | `EMAIL_FROM`            | Server            | Verified sender address (e.g. `MediGuide AI <no-reply@yourdomain.com>`) |
+| `EMAIL_REPLY_TO`        | Server (optional) | Reply-To address for transactional auth emails                          |
 | `GOOGLE_CLIENT_ID`      | Server (optional) | Google OAuth 2.0 Client ID                                              |
 | `GOOGLE_CLIENT_SECRET`  | Server (optional) | Google OAuth 2.0 Client Secret                                          |
 | `GEMINI_API_KEY`        | Server            | Google Gemini API key for AI Assistant (or use `OPENAI_API_KEY`)        |
@@ -78,6 +79,11 @@ AI-powered healthcare education and appointment preparation platform.
 | `OPENAI_BASE_URL`       | Server (optional) | Defaults to `https://api.openai.com/v1`                                 |
 | `OPENAI_MODEL`          | Server (optional) | Defaults to `gpt-4o-mini`                                               |
 | `VITE_APP_URL`          | Public (optional) | Canonical site URL for `sitemap.xml` and trusted origins                |
+
+## Architecture Overview
+
+- **Authentication & Sessions (`src/lib/auth.ts`, `src/routes/api/auth/$.ts`):** Better Auth using Drizzle ORM (`user`, `session`, `account`, `verification`) with UUID primary keys, HTTP-only cookies, CSRF/Origin checks, dual `bcryptjs` + scrypt password verification, Resend verification/reset emails, and Google OAuth with trusted-provider account linking.
+- **Database & Server Functions (`src/db/schema.ts`, `src/lib/*.functions.ts`):** All protected health data (`profiles`, `user_roles`, `chat_sessions`, `chat_messages`, `appointments`, `lab_results`, `medication_lookups`, `audit_log`) lives in Neon PostgreSQL (`@neondatabase/serverless`) behind `requireAuth` / `requireAdmin` server middleware with strict per-user `userId` scoping.
 
 ## Google OAuth Redirect URIs
 

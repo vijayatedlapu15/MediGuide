@@ -5,6 +5,8 @@
  * SAFETY DEFAULTS:
  * - Defaults to --dry-run (reads and validates without writing to Neon).
  * - Requires --execute AND --confirm-target to write data.
+ * - Blocks accidental execution against non-development/production Neon targets
+ *   unless BOTH --allow-production AND --confirm-production are explicitly passed.
  * - Never prints connection strings, passwords, or password hashes.
  *
  * Environment variables:
@@ -18,34 +20,103 @@
  *   node scripts/migrate-supabase-to-neon.mjs --verify
  */
 
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 
 const { Pool } = pg;
 
-const args = new Set(process.argv.slice(2));
-const isExecute = args.has("--execute");
-const isVerify = args.has("--verify");
-const isConfirmed = args.has("--confirm-target");
-const allowExisting = args.has("--update-existing");
-const mode = isVerify ? "verify" : isExecute ? "execute" : "dry-run";
+export const DEV_ENDPOINT_PREFIXES = ["ep-tiny-cake-bs6jznmm"];
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 
-function getRequiredEnv(names) {
+export function parseMigrationFlags(argv = process.argv.slice(2)) {
+  const args = new Set(argv);
+  const isExecute = args.has("--execute");
+  const isVerify = args.has("--verify");
+  const isConfirmed = args.has("--confirm-target");
+  const allowExisting = args.has("--update-existing");
+  const allowProduction = args.has("--allow-production");
+  const confirmProduction = args.has("--confirm-production");
+  const mode = isVerify ? "verify" : isExecute ? "execute" : "dry-run";
+  return {
+    mode,
+    isExecute,
+    isVerify,
+    isConfirmed,
+    allowExisting,
+    allowProduction,
+    confirmProduction,
+  };
+}
+
+export function getRequiredEnv(names, env = process.env) {
   for (const name of names) {
-    const val = process.env[name]?.trim();
+    const val = env[name]?.trim();
     if (val) return { name, value: val };
   }
   throw new Error(`Missing required environment variable (${names.join(" or ")}).`);
 }
 
-function getSafeHost(connectionString) {
+export function getSafeHost(connectionString) {
   try {
-    return new URL(connectionString).host;
+    return new URL(connectionString).hostname;
   } catch {
     return "<invalid-url>";
   }
 }
 
-function extractDisplayName(userRow) {
+export function isKnownDevelopmentHost(hostname) {
+  const lower = String(hostname || "").toLowerCase();
+  if (!lower || lower === "<invalid-url>") return false;
+  if (LOCAL_HOSTS.has(lower)) return true;
+  return DEV_ENDPOINT_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+export function assertSafeMigrationTarget({
+  mode,
+  sourceUrl,
+  targetUrl,
+  flags,
+  env = process.env,
+}) {
+  const sourceHost = getSafeHost(sourceUrl);
+  const targetHost = getSafeHost(targetUrl);
+
+  if (targetHost === "<invalid-url>" || sourceHost === "<invalid-url>") {
+    throw new Error("Invalid source or target PostgreSQL connection URL.");
+  }
+
+  if (sourceHost === targetHost && sourceUrl === targetUrl) {
+    throw new Error("Refusing migration: source and target database URLs are identical.");
+  }
+
+  if (mode !== "execute") return;
+
+  if (!flags.isConfirmed) {
+    throw new Error("Refusing --execute without --confirm-target flag.");
+  }
+
+  const prodEnvDetected =
+    env.NODE_ENV === "production" ||
+    env.VERCEL_ENV === "production" ||
+    env.NEON_TARGET_ENV === "production";
+  const devTarget = isKnownDevelopmentHost(targetHost);
+
+  if (!devTarget || prodEnvDetected) {
+    if (!flags.allowProduction || !flags.confirmProduction) {
+      throw new Error(
+        `Safety block: target host "${targetHost}" is not a recognized development branch endpoint (or production environment flags are active). Pass BOTH --allow-production AND --confirm-production only when executing an approved production migration.`,
+      );
+    }
+  }
+}
+
+export function serializeJsonb(value, fallback = null) {
+  if (value === undefined || value === null) return fallback;
+  return JSON.stringify(value);
+}
+
+export function extractDisplayName(userRow) {
   const meta =
     userRow.raw_user_meta_data && typeof userRow.raw_user_meta_data === "object"
       ? userRow.raw_user_meta_data
@@ -58,7 +129,7 @@ function extractDisplayName(userRow) {
   return candidate ? String(candidate).trim() || "MediGuide User" : "MediGuide User";
 }
 
-function extractAvatarUrl(userRow) {
+export function extractAvatarUrl(userRow) {
   const meta =
     userRow.raw_user_meta_data && typeof userRow.raw_user_meta_data === "object"
       ? userRow.raw_user_meta_data
@@ -131,6 +202,11 @@ async function fetchSourceSnapshot(src) {
 async function getTargetCounts(dst) {
   const queries = [
     ["user", `SELECT count(*)::int AS c FROM "user"`],
+    [
+      "credential_accounts",
+      `SELECT count(*)::int AS c FROM "account" WHERE provider_id = 'credential'`,
+    ],
+    ["google_accounts", `SELECT count(*)::int AS c FROM "account" WHERE provider_id = 'google'`],
     ["account", `SELECT count(*)::int AS c FROM "account"`],
     ["profiles", `SELECT count(*)::int AS c FROM public.profiles`],
     ["user_roles", `SELECT count(*)::int AS c FROM public.user_roles`],
@@ -149,7 +225,24 @@ async function getTargetCounts(dst) {
   return counts;
 }
 
-async function run() {
+async function detectEmailConflicts(dst, sourceUsers) {
+  const existing = await dst.query(`SELECT id, lower(email) AS email FROM "user"`);
+  const existingByEmail = new Map(existing.rows.map((r) => [r.email, r.id]));
+  const conflicts = [];
+  for (const u of sourceUsers) {
+    const email = String(u.email).trim().toLowerCase();
+    const targetId = existingByEmail.get(email);
+    if (targetId && targetId !== u.id) {
+      conflicts.push({ email, sourceId: u.id, existingTargetId: targetId });
+    }
+  }
+  return conflicts;
+}
+
+export async function run() {
+  const flags = parseMigrationFlags(process.argv.slice(2));
+  const { mode, allowExisting } = flags;
+
   const srcEnv = getRequiredEnv(["SUPABASE_DATABASE_URL"]);
   const dstEnv = getRequiredEnv([
     "NEON_TARGET_DATABASE_URL",
@@ -157,13 +250,17 @@ async function run() {
     "DATABASE_URL",
   ]);
 
+  assertSafeMigrationTarget({
+    mode,
+    sourceUrl: srcEnv.value,
+    targetUrl: dstEnv.value,
+    flags,
+    env: process.env,
+  });
+
   console.log(`Mode: ${mode}`);
   console.log(`Source host (${srcEnv.name}): ${getSafeHost(srcEnv.value)}`);
   console.log(`Target host (${dstEnv.name}): ${getSafeHost(dstEnv.value)}`);
-
-  if (mode === "execute" && !isConfirmed) {
-    throw new Error("Refusing --execute without --confirm-target flag.");
-  }
 
   const srcPool = new Pool({
     connectionString: srcEnv.value,
@@ -176,34 +273,52 @@ async function run() {
 
   try {
     const snapshot = await fetchSourceSnapshot(srcPool);
+    const validUserIds = new Set(snapshot.users.map((u) => u.id));
+    const validSessionIds = new Set(
+      snapshot.chatSessions.filter((s) => validUserIds.has(s.user_id)).map((s) => s.id),
+    );
     const credentialUsers = snapshot.users.filter(
       (u) => typeof u.encrypted_password === "string" && u.encrypted_password.startsWith("$2"),
     );
-    const googleIdentities = snapshot.identities.filter((i) => i.provider === "google");
+    const googleIdentities = snapshot.identities.filter(
+      (i) => i.provider === "google" && validUserIds.has(i.user_id),
+    );
     const googleOnlyCount = snapshot.users.filter(
       (u) =>
         !(typeof u.encrypted_password === "string" && u.encrypted_password.startsWith("$2")) &&
         googleIdentities.some((g) => g.user_id === u.id),
     ).length;
 
-    console.log("Source counts:", {
+    const sourceSummary = {
       users: snapshot.users.length,
       usersWithBcryptHash: credentialUsers.length,
       googleIdentities: googleIdentities.length,
       googleOnlyUsers: googleOnlyCount,
-      profiles: snapshot.profiles.length,
-      userRoles: snapshot.userRoles.length,
-      chatSessions: snapshot.chatSessions.length,
-      chatMessages: snapshot.chatMessages.length,
-      appointments: snapshot.appointments.length,
-      labResults: snapshot.labResults.length,
-      medicationLookups: snapshot.medicationLookups.length,
+      profiles: snapshot.profiles.filter((p) => validUserIds.has(p.id)).length,
+      userRoles: snapshot.userRoles.filter((r) => validUserIds.has(r.user_id)).length,
+      chatSessions: validSessionIds.size,
+      chatMessages: snapshot.chatMessages.filter(
+        (m) => validUserIds.has(m.user_id) && validSessionIds.has(m.session_id),
+      ).length,
+      appointments: snapshot.appointments.filter((a) => validUserIds.has(a.user_id)).length,
+      labResults: snapshot.labResults.filter((l) => validUserIds.has(l.user_id)).length,
+      medicationLookups: snapshot.medicationLookups.filter((m) => validUserIds.has(m.user_id))
+        .length,
       auditLog: snapshot.auditLog.length,
-    });
+    };
+
+    console.log("Source counts:", sourceSummary);
 
     if (mode === "dry-run") {
-      const targetBefore = await getTargetCounts(dstPool);
+      const [targetBefore, emailConflicts] = await Promise.all([
+        getTargetCounts(dstPool),
+        detectEmailConflicts(dstPool, snapshot.users),
+      ]);
       console.log("Target current counts (dry-run, no writes performed):", targetBefore);
+      console.log(`Detected UUID/email conflicts: ${emailConflicts.length}`);
+      if (emailConflicts.length > 0) {
+        console.warn("Conflicting user IDs for identical emails:", emailConflicts);
+      }
       return;
     }
 
@@ -212,22 +327,60 @@ async function run() {
       const orphanRes = await dstPool.query(`
         SELECT
           (SELECT count(*)::int FROM "account" a LEFT JOIN "user" u ON u.id = a.user_id WHERE u.id IS NULL) AS orphan_accounts,
+          (SELECT count(*)::int FROM "session" s LEFT JOIN "user" u ON u.id = s.user_id WHERE u.id IS NULL) AS orphan_auth_sessions,
           (SELECT count(*)::int FROM public.profiles p LEFT JOIN "user" u ON u.id = p.id WHERE u.id IS NULL) AS orphan_profiles,
           (SELECT count(*)::int FROM public.user_roles r LEFT JOIN "user" u ON u.id = r.user_id WHERE u.id IS NULL) AS orphan_roles,
           (SELECT count(*)::int FROM public.chat_sessions s LEFT JOIN "user" u ON u.id = s.user_id WHERE u.id IS NULL) AS orphan_sessions,
           (SELECT count(*)::int FROM public.chat_messages m LEFT JOIN public.chat_sessions s ON s.id = m.session_id WHERE s.id IS NULL) AS orphan_messages,
+          (SELECT count(*)::int FROM public.chat_messages m LEFT JOIN "user" u ON u.id = m.user_id WHERE u.id IS NULL) AS orphan_message_users,
           (SELECT count(*)::int FROM public.appointments a LEFT JOIN "user" u ON u.id = a.user_id WHERE u.id IS NULL) AS orphan_appointments,
           (SELECT count(*)::int FROM public.lab_results l LEFT JOIN "user" u ON u.id = l.user_id WHERE u.id IS NULL) AS orphan_labs,
           (SELECT count(*)::int FROM public.medication_lookups m LEFT JOIN "user" u ON u.id = m.user_id WHERE u.id IS NULL) AS orphan_medications
       `);
       const orphans = orphanRes.rows[0] ?? {};
+      const missingCounts = {};
+      const pairs = [
+        ["user", sourceSummary.users, targetCounts.user],
+        [
+          "credential_accounts",
+          sourceSummary.usersWithBcryptHash,
+          targetCounts.credential_accounts,
+        ],
+        ["google_accounts", sourceSummary.googleIdentities, targetCounts.google_accounts],
+        ["profiles", sourceSummary.profiles, targetCounts.profiles],
+        ["user_roles", sourceSummary.userRoles, targetCounts.user_roles],
+        ["chat_sessions", sourceSummary.chatSessions, targetCounts.chat_sessions],
+        ["chat_messages", sourceSummary.chatMessages, targetCounts.chat_messages],
+        ["appointments", sourceSummary.appointments, targetCounts.appointments],
+        ["lab_results", sourceSummary.labResults, targetCounts.lab_results],
+        ["medication_lookups", sourceSummary.medicationLookups, targetCounts.medication_lookups],
+        ["audit_log", sourceSummary.auditLog, targetCounts.audit_log],
+      ];
+      for (const [label, srcCount, dstCount] of pairs) {
+        if (dstCount < srcCount) {
+          missingCounts[label] = { expectedAtLeast: srcCount, actual: dstCount };
+        }
+      }
+
       console.log("Target counts:", targetCounts);
       console.log("Integrity checks:", orphans);
       const hasOrphans = Object.values(orphans).some((v) => Number(v) > 0);
       if (hasOrphans) {
         throw new Error("Verification failed: orphaned records detected in target database.");
       }
+      if (Object.keys(missingCounts).length > 0) {
+        throw new Error(
+          `Verification failed: target counts lower than source counts: ${JSON.stringify(missingCounts)}`,
+        );
+      }
       return;
+    }
+
+    const conflicts = await detectEmailConflicts(dstPool, snapshot.users);
+    if (conflicts.length > 0) {
+      throw new Error(
+        `Refusing migration: ${conflicts.length} email conflict(s) detected between existing target users and Supabase source UUIDs.`,
+      );
     }
 
     // Execute mode inside an explicit transaction
@@ -235,7 +388,6 @@ async function run() {
     try {
       await client.query("BEGIN");
 
-      const validUserIds = new Set(snapshot.users.map((u) => u.id));
       const conflictClause = allowExisting
         ? "DO UPDATE SET name = EXCLUDED.name, email_verified = EXCLUDED.email_verified, image = EXCLUDED.image, updated_at = EXCLUDED.updated_at"
         : "DO NOTHING";
@@ -315,15 +467,13 @@ async function run() {
         await client.query(
           `INSERT INTO public.user_roles (id, user_id, role, created_at)
            VALUES ($1, $2, $3::public.app_role, $4)
-           ON CONFLICT (user_id, role) DO NOTHING`,
+           ON CONFLICT DO NOTHING`,
           [r.id, r.user_id, r.role, r.created_at],
         );
       }
 
-      const validSessionIds = new Set();
       for (const s of snapshot.chatSessions) {
         if (!validUserIds.has(s.user_id)) continue;
-        validSessionIds.add(s.id);
         await client.query(
           `INSERT INTO public.chat_sessions (id, user_id, title, topic, created_at, updated_at)
            VALUES ($1, $2, $3, $4, $5, $6)
@@ -344,7 +494,7 @@ async function run() {
             m.user_id,
             m.role,
             m.content,
-            m.structured ? JSON.stringify(m.structured) : null,
+            serializeJsonb(m.structured, null),
             m.severity ?? null,
             m.created_at,
           ],
@@ -364,7 +514,7 @@ async function run() {
             a.clinician,
             a.scheduled_for,
             a.reason,
-            JSON.stringify(a.questions ?? []),
+            serializeJsonb(a.questions ?? [], "[]"),
             a.notes,
             a.created_at,
             a.updated_at ?? a.created_at,
@@ -383,7 +533,7 @@ async function run() {
             l.user_id,
             l.label,
             l.raw_input,
-            l.explanation ? JSON.stringify(l.explanation) : null,
+            serializeJsonb(l.explanation, null),
             l.created_at,
           ],
         );
@@ -395,7 +545,7 @@ async function run() {
           `INSERT INTO public.medication_lookups (id, user_id, medication, info, created_at)
            VALUES ($1, $2, $3, $4::jsonb, $5)
            ON CONFLICT (id) DO NOTHING`,
-          [m.id, m.user_id, m.medication, m.info ? JSON.stringify(m.info) : null, m.created_at],
+          [m.id, m.user_id, m.medication, serializeJsonb(m.info, null), m.created_at],
         );
       }
 
@@ -405,7 +555,7 @@ async function run() {
           `INSERT INTO public.audit_log (id, user_id, action, meta, created_at)
            VALUES ($1, $2, $3, $4::jsonb, $5)
            ON CONFLICT (id) DO NOTHING`,
-          [log.id, uid, log.action, log.meta ? JSON.stringify(log.meta) : null, log.created_at],
+          [log.id, uid, log.action, serializeJsonb(log.meta, null), log.created_at],
         );
       }
 
@@ -424,7 +574,12 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  console.error("Migration failed:", err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  run().catch((err) => {
+    console.error("Migration failed:", err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

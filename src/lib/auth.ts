@@ -1,6 +1,7 @@
 import bcrypt from "bcryptjs";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { APIError } from "better-auth/api";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { db } from "@/db";
@@ -13,7 +14,7 @@ import {
   users,
   verifications,
 } from "@/db/schema";
-import { sendResetPasswordEmail, sendVerificationEmail } from "./email.server";
+import { EmailDeliveryError, sendResetPasswordEmail, sendVerificationEmail } from "./email.server";
 
 function normalizeOrigin(raw: string | undefined): string | undefined {
   const trimmed = raw?.trim();
@@ -55,7 +56,21 @@ export function isGoogleOAuthConfigured(): boolean {
   return Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
 }
 
-function createBetterAuth() {
+async function deliverAuthEmail(sendFn: () => Promise<void>): Promise<void> {
+  try {
+    await sendFn();
+  } catch (err) {
+    if (err instanceof EmailDeliveryError) {
+      throw APIError.fromStatus("SERVICE_UNAVAILABLE", {
+        message: err.message,
+        code: err.code,
+      });
+    }
+    throw err;
+  }
+}
+
+export function createBetterAuth() {
   const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
   const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
 
@@ -87,6 +102,8 @@ function createBetterAuth() {
       requireEmailVerification: true,
       minPasswordLength: 8,
       maxPasswordLength: 128,
+      resetPasswordTokenExpiresIn: 3600,
+      revokeSessionsOnPasswordReset: true,
       password: {
         // Use Better Auth's default scrypt hasher for all new passwords/resets
         hash: (password) => hashPassword(password),
@@ -99,21 +116,40 @@ function createBetterAuth() {
         },
       },
       sendResetPassword: async ({ user, url }) => {
-        await sendResetPasswordEmail({
-          to: user.email,
-          name: user.name,
-          url,
+        await deliverAuthEmail(() =>
+          sendResetPasswordEmail({
+            to: user.email,
+            name: user.name,
+            url,
+          }),
+        );
+      },
+      onPasswordReset: async ({ user }) => {
+        await db.insert(auditLog).values({
+          userId: user.id,
+          action: "password_reset",
+          meta: { source: "better_auth" },
         });
       },
     },
     emailVerification: {
       sendOnSignUp: true,
       autoSignInAfterVerification: true,
+      expiresIn: 3600,
       sendVerificationEmail: async ({ user, url }) => {
-        await sendVerificationEmail({
-          to: user.email,
-          name: user.name,
-          url,
+        await deliverAuthEmail(() =>
+          sendVerificationEmail({
+            to: user.email,
+            name: user.name,
+            url,
+          }),
+        );
+      },
+      afterEmailVerification: async (user) => {
+        await db.insert(auditLog).values({
+          userId: user.id,
+          action: "email_verified",
+          meta: { source: "better_auth" },
         });
       },
     },

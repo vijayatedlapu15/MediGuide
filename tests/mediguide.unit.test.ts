@@ -2,6 +2,14 @@ import { describe, expect, it } from "vitest";
 import { parseLabText, validateLabFile } from "@/lib/lab-parser";
 import { detectEmergencyRedFlags } from "@/lib/ai.server";
 import { parseAppointmentNotes } from "@/lib/appointments.functions";
+import {
+  buildAuthEmailContent,
+  EmailDeliveryError,
+  isEmailConfigured,
+  isValidEmailFormat,
+  sendResetPasswordEmail,
+  sendVerificationEmail,
+} from "@/lib/email.server";
 
 describe("Lab Report Parser & Validation", () => {
   it("accepts PDF, JPG, JPEG, and PNG files within size limit", () => {
@@ -76,5 +84,212 @@ describe("Appointment Notes Serialization", () => {
       summary: "Plain text legacy note",
     });
     expect(parseAppointmentNotes(null)).toEqual({});
+  });
+});
+
+describe("Transactional Email Helper & Resend Safety", () => {
+  it("validates sender/recipient email formats and reports unconfigured env accurately", () => {
+    expect(isValidEmailFormat("no-reply@mediguide-ai.org")).toBe(true);
+    expect(isValidEmailFormat("MediGuide AI <no-reply@mediguide-ai.org>")).toBe(true);
+    expect(isValidEmailFormat("not-an-email")).toBe(false);
+
+    const prevKey = process.env.RESEND_API_KEY;
+    const prevFrom = process.env.EMAIL_FROM;
+    try {
+      delete process.env.RESEND_API_KEY;
+      delete process.env.EMAIL_FROM;
+      expect(isEmailConfigured()).toBe(false);
+
+      process.env.RESEND_API_KEY = "re_test_dummy";
+      process.env.EMAIL_FROM = "invalid-sender";
+      expect(isEmailConfigured()).toBe(false);
+
+      process.env.EMAIL_FROM = "MediGuide AI <no-reply@mediguide-ai.org>";
+      expect(isEmailConfigured()).toBe(true);
+    } finally {
+      if (prevKey === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = prevKey;
+      if (prevFrom === undefined) delete process.env.EMAIL_FROM;
+      else process.env.EMAIL_FROM = prevFrom;
+    }
+  });
+
+  it("escapes HTML in email greeting and URL and omits secrets", () => {
+    const content = buildAuthEmailContent({
+      kind: "verification",
+      name: `<script>alert("xss")</script>`,
+      url: "https://mediguide.example.com/api/auth/verify-email?token=abc&callbackURL=%2Fdashboard",
+    });
+
+    expect(content.subject).toBe("Verify your MediGuide AI email address");
+    expect(content.html).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+    expect(content.html).not.toContain("<script>");
+    expect(content.text).toContain("expires in 1 hour");
+  });
+
+  it("throws typed EmailDeliveryError without credentials for verification and password reset", async () => {
+    const prevKey = process.env.RESEND_API_KEY;
+    const prevFrom = process.env.EMAIL_FROM;
+    try {
+      delete process.env.RESEND_API_KEY;
+      delete process.env.EMAIL_FROM;
+
+      await expect(
+        sendVerificationEmail({
+          to: "patient@example.com",
+          name: "Patient",
+          url: "http://localhost:3000/api/auth/verify-email?token=test",
+        }),
+      ).rejects.toMatchObject({
+        name: "EmailDeliveryError",
+        code: "EMAIL_DELIVERY_NOT_CONFIGURED",
+      } satisfies Partial<EmailDeliveryError>);
+
+      await expect(
+        sendResetPasswordEmail({
+          to: "patient@example.com",
+          name: "Patient",
+          url: "http://localhost:3000/api/auth/reset-password/test?callbackURL=/reset-password",
+        }),
+      ).rejects.toMatchObject({
+        name: "EmailDeliveryError",
+        code: "EMAIL_DELIVERY_NOT_CONFIGURED",
+      } satisfies Partial<EmailDeliveryError>);
+    } finally {
+      if (prevKey === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = prevKey;
+      if (prevFrom === undefined) delete process.env.EMAIL_FROM;
+      else process.env.EMAIL_FROM = prevFrom;
+    }
+  });
+
+  it("rejects invalid recipient addresses and invalid REPLY_TO values safely", async () => {
+    const prevKey = process.env.RESEND_API_KEY;
+    const prevFrom = process.env.EMAIL_FROM;
+    const prevReplyTo = process.env.EMAIL_REPLY_TO;
+    try {
+      process.env.RESEND_API_KEY = "re_test_dummy";
+      process.env.EMAIL_FROM = "MediGuide AI <no-reply@mediguide-ai.org>";
+      process.env.EMAIL_REPLY_TO = "invalid-reply-to";
+
+      await expect(
+        sendVerificationEmail({
+          to: "not-an-email",
+          name: "Patient",
+          url: "http://localhost:3000/api/auth/verify-email?token=test",
+        }),
+      ).rejects.toMatchObject({
+        name: "EmailDeliveryError",
+        code: "EMAIL_DELIVERY_FAILED",
+      } satisfies Partial<EmailDeliveryError>);
+
+      await expect(
+        sendVerificationEmail({
+          to: "patient@example.com",
+          name: "Patient",
+          url: "not-a-valid-url",
+        }),
+      ).rejects.toMatchObject({
+        name: "EmailDeliveryError",
+        code: "EMAIL_DELIVERY_FAILED",
+      } satisfies Partial<EmailDeliveryError>);
+
+      await expect(
+        sendVerificationEmail({
+          to: "patient@example.com",
+          name: "Patient",
+          url: "http://localhost:3000/api/auth/verify-email?token=test",
+        }),
+      ).rejects.toMatchObject({
+        name: "EmailDeliveryError",
+        code: "EMAIL_DELIVERY_NOT_CONFIGURED",
+      } satisfies Partial<EmailDeliveryError>);
+    } finally {
+      if (prevKey === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = prevKey;
+      if (prevFrom === undefined) delete process.env.EMAIL_FROM;
+      else process.env.EMAIL_FROM = prevFrom;
+      if (prevReplyTo === undefined) delete process.env.EMAIL_REPLY_TO;
+      else process.env.EMAIL_REPLY_TO = prevReplyTo;
+    }
+  });
+});
+
+describe("Supabase-to-Neon Migration Script Safeguards", () => {
+  it("blocks accidental production execution and permits dry-run or dev-confirmed runs", async () => {
+    const mod = await import("../scripts/migrate-supabase-to-neon.mjs");
+    const srcUrl = "postgresql://postgres:secret@db.example.supabase.co:5432/postgres";
+    const devUrl =
+      "postgresql://neondb_owner:secret@ep-tiny-cake-bs6jznmm.ap-southeast-1.aws.neon.tech/neondb";
+    const prodUrl =
+      "postgresql://neondb_owner:secret@ep-prod-example-99999999.ap-southeast-1.aws.neon.tech/neondb";
+
+    // Dry-run and verify never write regardless of target
+    expect(() =>
+      mod.assertSafeMigrationTarget({
+        mode: "dry-run",
+        sourceUrl: srcUrl,
+        targetUrl: prodUrl,
+        flags: mod.parseMigrationFlags(["--dry-run"]),
+      }),
+    ).not.toThrow();
+
+    // Identical source and target is always blocked
+    expect(() =>
+      mod.assertSafeMigrationTarget({
+        mode: "dry-run",
+        sourceUrl: devUrl,
+        targetUrl: devUrl,
+        flags: mod.parseMigrationFlags(["--dry-run"]),
+      }),
+    ).toThrow(/identical/i);
+
+    // Execute requires --confirm-target even on dev
+    expect(() =>
+      mod.assertSafeMigrationTarget({
+        mode: "execute",
+        sourceUrl: srcUrl,
+        targetUrl: devUrl,
+        flags: mod.parseMigrationFlags(["--execute"]),
+      }),
+    ).toThrow(/--confirm-target/i);
+
+    // Execute on dev with --confirm-target passes (non-production env)
+    expect(() =>
+      mod.assertSafeMigrationTarget({
+        mode: "execute",
+        sourceUrl: srcUrl,
+        targetUrl: devUrl,
+        flags: mod.parseMigrationFlags(["--execute", "--confirm-target"]),
+        env: {},
+      }),
+    ).not.toThrow();
+
+    // Execute on non-dev / production endpoint is blocked unless BOTH prod flags are passed
+    expect(() =>
+      mod.assertSafeMigrationTarget({
+        mode: "execute",
+        sourceUrl: srcUrl,
+        targetUrl: prodUrl,
+        flags: mod.parseMigrationFlags(["--execute", "--confirm-target"]),
+        env: {},
+      }),
+    ).toThrow(/Safety block/i);
+
+    expect(() =>
+      mod.assertSafeMigrationTarget({
+        mode: "execute",
+        sourceUrl: srcUrl,
+        targetUrl: prodUrl,
+        flags: mod.parseMigrationFlags(["--execute", "--confirm-target", "--allow-production"]),
+        env: {},
+      }),
+    ).toThrow(/--confirm-production/i);
+
+    // Preserves falsy JSONB values accurately instead of dropping false/0
+    expect(mod.serializeJsonb(false, null)).toBe("false");
+    expect(mod.serializeJsonb(0, null)).toBe("0");
+    expect(mod.serializeJsonb(null, "[]")).toBe("[]");
+    expect(mod.extractDisplayName({ email: "jane.doe@example.com" })).toBe("jane.doe");
   });
 });

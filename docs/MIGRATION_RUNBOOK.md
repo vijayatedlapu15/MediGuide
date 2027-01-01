@@ -9,10 +9,12 @@ This document covers data migration, verification, Vercel deployment environment
 Before migrating production users or deploying to production, configure these external provider credentials:
 
 1. **Resend (Email verification & Password reset)**
-   - Create an API key in [Resend](https://resend.com/) and verify your sending domain.
-   - Set:
-     - `RESEND_API_KEY`
-     - `EMAIL_FROM` (e.g. `MediGuide AI <no-reply@yourdomain.com>`)
+   - Create an API key in [Resend](https://resend.com/api-keys).
+   - Add and verify your sending domain in **Resend → Domains** (configure the DNS SPF/DKIM TXT/MX records). Sending to external users requires a verified domain in `EMAIL_FROM`.
+   - Set these variables in `.env` (local) and **Vercel Project Settings → Environment Variables** (production/preview):
+     - `RESEND_API_KEY`: Server-side Resend API key (`re_...`)
+     - `EMAIL_FROM`: Verified sender identity (e.g. `MediGuide AI <no-reply@yourdomain.com>`)
+     - `EMAIL_REPLY_TO` _(optional)_: Support address for replies (e.g. `support@yourdomain.com`)
 
 2. **Google OAuth (Continue with Google)**
    - In Google Cloud Console → APIs & Services → Credentials → OAuth 2.0 Client IDs:
@@ -69,9 +71,15 @@ SUPABASE_DATABASE_URL="postgresql://postgres:..." NEON_TARGET_DATABASE_URL="<neo
 SUPABASE_DATABASE_URL="postgresql://postgres:..." NEON_TARGET_DATABASE_URL="<neon-dev-unpooled-url>" node scripts/migrate-supabase-to-neon.mjs --verify
 ```
 
-### Step D: Run Against Neon Production (Only During Cutover Window)
+### Step D: Run Against Neon Production (Only During Approved Cutover Window)
 
-Repeat Step A–C targeting Neon production's `DATABASE_URL_UNPOOLED`.
+To prevent accidental writes to production, `--execute` refuses any target other than the `development` branch (`ep-tiny-cake-bs6jznmm`) unless **both** `--allow-production` and `--confirm-production` are passed explicitly:
+
+```bash
+SUPABASE_DATABASE_URL="postgresql://postgres:..." NEON_TARGET_DATABASE_URL="<neon-prod-unpooled-url>" node scripts/migrate-supabase-to-neon.mjs --dry-run
+SUPABASE_DATABASE_URL="postgresql://postgres:..." NEON_TARGET_DATABASE_URL="<neon-prod-unpooled-url>" node scripts/migrate-supabase-to-neon.mjs --execute --confirm-target --allow-production --confirm-production
+SUPABASE_DATABASE_URL="postgresql://postgres:..." NEON_TARGET_DATABASE_URL="<neon-prod-unpooled-url>" node scripts/migrate-supabase-to-neon.mjs --verify
+```
 
 ---
 
@@ -88,6 +96,7 @@ Configure all of the following in **Vercel Project Settings → Environment Vari
 | `VITE_BETTER_AUTH_URL`  | Client (optional) | Usually leave unset or set to canonical origin so same-origin `/api/auth` works across preview & production |
 | `RESEND_API_KEY`        | Server            | Resend API key for verification & reset emails                                                              |
 | `EMAIL_FROM`            | Server            | Verified Resend sender (`MediGuide AI <no-reply@yourdomain.com>`)                                           |
+| `EMAIL_REPLY_TO`        | Server (optional) | Reply-To address for transactional auth emails                                                              |
 | `GOOGLE_CLIENT_ID`      | Server            | Google OAuth 2.0 Client ID                                                                                  |
 | `GOOGLE_CLIENT_SECRET`  | Server            | Google OAuth 2.0 Client Secret                                                                              |
 | `GEMINI_API_KEY`        | Server            | Google Gemini API key (or `OPENAI_API_KEY`)                                                                 |

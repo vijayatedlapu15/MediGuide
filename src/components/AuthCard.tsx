@@ -56,8 +56,16 @@ export function AuthCard({
   async function handleResendVerification() {
     const targetEmail = (needsVerificationEmail ?? email).trim().toLowerCase();
     if (!EMAIL_RE.test(targetEmail)) return;
+    if (capabilities && !capabilities.emailConfigured) {
+      const msg =
+        "Verification email delivery is not configured on the server yet (missing RESEND_API_KEY / EMAIL_FROM).";
+      setErrorMsg(msg);
+      toast.error(msg);
+      return;
+    }
     setResending(true);
     setErrorMsg(null);
+    setInfoMsg(null);
     try {
       const { error } = await authClient.sendVerificationEmail({
         email: targetEmail,
@@ -142,10 +150,17 @@ export function AuthCard({
         }
 
         setNeedsVerificationEmail(trimmedEmail);
-        setInfoMsg(
-          `Account created! We sent a verification link to ${trimmedEmail}. Please confirm your email before signing in.`,
-        );
-        toast.success("Account created — check your email to verify your address.");
+        if (capabilities && !capabilities.emailConfigured) {
+          setErrorMsg(
+            "Your account was created, but email delivery is not configured on the server yet (missing RESEND_API_KEY / EMAIL_FROM). Verification email could not be sent.",
+          );
+          toast.warning("Account created — email delivery is not configured on the server.");
+        } else {
+          setInfoMsg(
+            `Account created! We sent a verification link to ${trimmedEmail}. Please confirm your email before signing in.`,
+          );
+          toast.success("Account created — check your email to verify your address.");
+        }
       } else {
         const { data, error } = await authClient.signIn.email({
           email: trimmedEmail,
