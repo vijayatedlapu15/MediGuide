@@ -3,6 +3,14 @@ import { parseLabText, validateLabFile } from "@/lib/lab-parser";
 import { detectEmergencyRedFlags } from "@/lib/ai.server";
 import { parseAppointmentNotes } from "@/lib/appointments.functions";
 import {
+  extractMatchedDosageForms,
+  extractMatchedStrengths,
+  getStaticDrugEquivalents,
+  parseMedicationQuery,
+  selectBestOpenFdaMatch,
+  type OpenFdaLabelRecord,
+} from "@/lib/medications.functions";
+import {
   getGoogleOAuthCallbackUrl,
   getGoogleOAuthStatus,
   isGoogleOAuthConfigured,
@@ -409,5 +417,111 @@ describe("Google OAuth Configuration Status", () => {
       if (prevUrl === undefined) delete process.env.BETTER_AUTH_URL;
       else process.env.BETTER_AUTH_URL = prevUrl;
     }
+  });
+});
+
+describe("Medication Query Parsing, Equivalents & Strict Candidate Matching", () => {
+  it("parses drug names, strengths, and dosage forms without losing strength units", () => {
+    expect(parseMedicationQuery("Paracetamol 500 mg")).toEqual({
+      raw: "Paracetamol 500 mg",
+      drugName: "Paracetamol",
+      strengths: [{ raw: "500 mg", value: "500", unit: "mg" }],
+      dosageForms: [],
+    });
+    expect(parseMedicationQuery("Acetaminophen 500mg tablet")).toEqual({
+      raw: "Acetaminophen 500mg tablet",
+      drugName: "Acetaminophen",
+      strengths: [{ raw: "500mg", value: "500", unit: "mg" }],
+      dosageForms: ["tablet"],
+    });
+    expect(parseMedicationQuery("500 mg").drugName).toBe("");
+  });
+
+  it("maps Paracetamol and Acetaminophen as equivalent generic medication names", () => {
+    const fromParacetamol = getStaticDrugEquivalents("Paracetamol");
+    const fromAcetaminophen = getStaticDrugEquivalents("Acetaminophen");
+    expect(fromParacetamol).toContain("paracetamol");
+    expect(fromParacetamol).toContain("acetaminophen");
+    expect(fromAcetaminophen).toContain("paracetamol");
+    expect(fromAcetaminophen).toContain("acetaminophen");
+  });
+
+  it("never matches unrelated drugs like Ofloxacin and selects exact single-ingredient strength matches", () => {
+    const ofloxacinCandidate: OpenFdaLabelRecord = {
+      openfda: {
+        brand_name: ["Ofloxacin Ophthalmic Solution"],
+        generic_name: ["OFLOXACIN"],
+        substance_name: ["OFLOXACIN"],
+        route: ["OPHTHALMIC"],
+      },
+      indications_and_usage: [
+        "Bacterial eye infections. Each mL contains 3 mg of ofloxacin (500 drops).",
+      ],
+    };
+
+    const comboColdCandidate: OpenFdaLabelRecord = {
+      openfda: {
+        brand_name: ["Daytime Cold and Flu"],
+        generic_name: ["ACETAMINOPHEN, DEXTROMETHORPHAN HBR, PHENYLEPHRINE HCL"],
+        substance_name: [
+          "ACETAMINOPHEN",
+          "DEXTROMETHORPHAN HYDROBROMIDE",
+          "PHENYLEPHRINE HYDROCHLORIDE",
+        ],
+        route: ["ORAL"],
+      },
+      active_ingredient: [
+        "Acetaminophen 650 mg, Dextromethorphan HBr 20 mg, Phenylephrine HCl 10 mg",
+      ],
+    };
+
+    const acetaminophen325Candidate: OpenFdaLabelRecord = {
+      openfda: {
+        brand_name: ["Regular Strength Acetaminophen"],
+        generic_name: ["ACETAMINOPHEN"],
+        substance_name: ["ACETAMINOPHEN"],
+        route: ["ORAL"],
+      },
+      active_ingredient: ["Active ingredient (in each tablet) Acetaminophen 325 mg"],
+    };
+
+    const acetaminophen500Candidate: OpenFdaLabelRecord = {
+      openfda: {
+        brand_name: ["Extra Strength Acetaminophen"],
+        generic_name: ["ACETAMINOPHEN"],
+        substance_name: ["ACETAMINOPHEN"],
+        route: ["ORAL"],
+      },
+      active_ingredient: ["Active ingredient (in each caplet) Acetaminophen 500 mg"],
+      indications_and_usage: ["Temporarily relieves minor aches and pains and reduces fever."],
+      warnings: ["Liver warning: This product contains acetaminophen."],
+    };
+
+    const parsedParacetamol = parseMedicationQuery("Paracetamol 500 mg");
+    const equivTerms = getStaticDrugEquivalents(parsedParacetamol.drugName);
+    const pool = [
+      ofloxacinCandidate,
+      comboColdCandidate,
+      acetaminophen325Candidate,
+      acetaminophen500Candidate,
+    ];
+
+    const matched = selectBestOpenFdaMatch(pool, parsedParacetamol, equivTerms);
+    expect(matched).toBe(acetaminophen500Candidate);
+    expect(extractMatchedStrengths(matched!, parsedParacetamol.strengths)).toEqual(["500 mg"]);
+    expect(extractMatchedDosageForms(matched!)).toEqual(["Caplet"]);
+
+    // Unrelated-only pool must return null (no false positive match)
+    expect(selectBestOpenFdaMatch([ofloxacinCandidate], parsedParacetamol, equivTerms)).toBeNull();
+
+    // Non-existent strength must return null rather than wrong-strength or unrelated label
+    const wrongStrength = parseMedicationQuery("Paracetamol 999 mg");
+    expect(selectBestOpenFdaMatch(pool, wrongStrength, equivTerms)).toBeNull();
+
+    // Completely unknown medication must return null
+    const unknownParsed = parseMedicationQuery("ZzzNotARealDrug 500 mg");
+    expect(
+      selectBestOpenFdaMatch(pool, unknownParsed, getStaticDrugEquivalents(unknownParsed.drugName)),
+    ).toBeNull();
   });
 });

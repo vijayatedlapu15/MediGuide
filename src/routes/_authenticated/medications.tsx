@@ -159,11 +159,11 @@ function MedsPage() {
             <Info className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
             <div>
               <h2 className="font-semibold">
-                No official FDA drug label match found for "{activeInfo.query}"
+                No matching medication found for "{activeInfo.query}"
               </h2>
               <p className="text-sm text-muted-foreground mt-1">
-                MediGuide AI does not guess or fabricate medication information. Check the spelling
-                or try the generic name.
+                {activeInfo.noMatchReason ||
+                  "MediGuide AI does not guess or fabricate medication information. Check the spelling or try the generic name."}
               </p>
             </div>
           </div>
@@ -219,10 +219,28 @@ function MedsPage() {
               </span>
             </div>
 
-            {activeInfo.drugClasses.length > 0 && (
+            {(activeInfo.drugClasses.length > 0 ||
+              activeInfo.route.length > 0 ||
+              (activeInfo.strength?.length ?? 0) > 0 ||
+              (activeInfo.dosageForm?.length ?? 0) > 0) && (
               <p className="text-xs text-muted-foreground">
-                Class: {activeInfo.drugClasses.join(" · ")}
-                {activeInfo.route.length > 0 ? ` · Route: ${activeInfo.route.join(", ")}` : ""}
+                {[
+                  activeInfo.genericNames.length > 0
+                    ? `Generic: ${activeInfo.genericNames.join(", ")}`
+                    : null,
+                  activeInfo.strength && activeInfo.strength.length > 0
+                    ? `Strength: ${activeInfo.strength.join(", ")}`
+                    : null,
+                  activeInfo.dosageForm && activeInfo.dosageForm.length > 0
+                    ? `Form: ${activeInfo.dosageForm.join(", ")}`
+                    : null,
+                  activeInfo.route.length > 0 ? `Route: ${activeInfo.route.join(", ")}` : null,
+                  activeInfo.drugClasses.length > 0
+                    ? `Class: ${activeInfo.drugClasses.join(" · ")}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </p>
             )}
           </div>

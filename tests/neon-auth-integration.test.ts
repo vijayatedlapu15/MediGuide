@@ -24,6 +24,7 @@ import {
 } from "@/db/schema";
 import { createBetterAuth, getAuth, isGoogleOAuthConfigured } from "@/lib/auth";
 import { callMedicalEducationAI } from "@/lib/ai.server";
+import { searchOpenFdaMedication } from "@/lib/medications.functions";
 
 function loadLocalEnv() {
   const envPath = path.resolve(process.cwd(), ".env");
@@ -1082,5 +1083,39 @@ describe("Neon + Better Auth Integration & Security Tests", () => {
         else process.env[k] = v;
       }
     }
+  });
+
+  it("matches Paracetamol 500 mg and Acetaminophen 500 mg equivalently against OpenFDA without returning unrelated drugs", async () => {
+    // 1. Paracetamol 500 mg -> must match Acetaminophen 500 mg (NEVER Ofloxacin)
+    const paracetamol = await searchOpenFdaMedication("Paracetamol 500 mg");
+    expect(paracetamol.match).not.toBeNull();
+    const pOpenfda = (paracetamol.match?.openfda ?? {}) as Record<string, string[] | undefined>;
+    const pNames = [...(pOpenfda.generic_name ?? []), ...(pOpenfda.substance_name ?? [])].join(" ");
+    expect(pNames).toMatch(/ACETAMINOPHEN/i);
+    expect(pNames).not.toMatch(/OFLOXACIN/i);
+    expect((pOpenfda.route ?? []).join(" ")).not.toMatch(/OPHTHALMIC/i);
+
+    // 2. Acetaminophen 500 mg -> must match Acetaminophen 500 mg
+    const acetaminophen = await searchOpenFdaMedication("Acetaminophen 500 mg");
+    expect(acetaminophen.match).not.toBeNull();
+    const aOpenfda = (acetaminophen.match?.openfda ?? {}) as Record<string, string[] | undefined>;
+    const aNames = [...(aOpenfda.generic_name ?? []), ...(aOpenfda.substance_name ?? [])].join(" ");
+    expect(aNames).toMatch(/ACETAMINOPHEN/i);
+
+    // 3. Unrelated medication query (Ibuprofen 200 mg) -> must return Ibuprofen, not Acetaminophen or Ofloxacin
+    const ibuprofen = await searchOpenFdaMedication("Ibuprofen 200 mg");
+    expect(ibuprofen.match).not.toBeNull();
+    const iOpenfda = (ibuprofen.match?.openfda ?? {}) as Record<string, string[] | undefined>;
+    expect(
+      [...(iOpenfda.generic_name ?? []), ...(iOpenfda.substance_name ?? [])].join(" "),
+    ).toMatch(/IBUPROFEN/i);
+
+    // 4. No-match behavior: unknown drug and nonexistent strength must return null cleanly
+    const unknown = await searchOpenFdaMedication("MediGuideNonExistentDrugXYZ 500 mg");
+    expect(unknown.match).toBeNull();
+
+    const nonexistentStrength = await searchOpenFdaMedication("Paracetamol 9999 mg");
+    expect(nonexistentStrength.match).toBeNull();
+    expect(nonexistentStrength.hadDrugNameMatchesWithoutStrength).toBe(true);
   });
 });
