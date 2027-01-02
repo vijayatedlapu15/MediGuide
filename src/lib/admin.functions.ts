@@ -3,14 +3,22 @@ import { getRequest } from "@tanstack/react-start/server";
 import { desc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { auditLog, userRoles, type AppRole, type JsonValue } from "@/db/schema";
-import { auth, isGoogleOAuthConfigured } from "@/lib/auth";
+import { auth, getGoogleOAuthStatus } from "@/lib/auth";
 import { requireAdmin, requireAuth } from "@/lib/auth-middleware";
-import { isEmailConfigured } from "@/lib/email.server";
+import {
+  getEmailDeliveryProvider,
+  isEmailConfigured,
+  isEmailSandboxSender,
+} from "@/lib/email.server";
 
 export const getAuthCapabilities = createServerFn({ method: "GET" }).handler(async () => {
+  const googleOAuthStatus = getGoogleOAuthStatus();
   return {
-    googleOAuthEnabled: isGoogleOAuthConfigured(),
+    googleOAuthEnabled: googleOAuthStatus.configured,
+    googleOAuthStatus,
     emailConfigured: isEmailConfigured(),
+    emailProvider: getEmailDeliveryProvider(),
+    emailSandboxOnly: isEmailSandboxSender(),
   };
 });
 

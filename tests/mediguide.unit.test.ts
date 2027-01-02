@@ -3,10 +3,18 @@ import { parseLabText, validateLabFile } from "@/lib/lab-parser";
 import { detectEmergencyRedFlags } from "@/lib/ai.server";
 import { parseAppointmentNotes } from "@/lib/appointments.functions";
 import {
+  getGoogleOAuthCallbackUrl,
+  getGoogleOAuthStatus,
+  isGoogleOAuthConfigured,
+} from "@/lib/auth";
+import {
   buildAuthEmailContent,
   EmailDeliveryError,
+  getEmailDeliveryProvider,
   isEmailConfigured,
+  isEmailSandboxSender,
   isValidEmailFormat,
+  normalizeRecipientEmail,
   sendResetPasswordEmail,
   sendVerificationEmail,
 } from "@/lib/email.server";
@@ -87,26 +95,52 @@ describe("Appointment Notes Serialization", () => {
   });
 });
 
-describe("Transactional Email Helper & Resend Safety", () => {
-  it("validates sender/recipient email formats and reports unconfigured env accurately", () => {
+describe("Transactional Email Helper (Gmail SMTP + Resend Fallback)", () => {
+  it("validates sender/recipient formats and resolves Gmail primary vs Resend fallback accurately", () => {
     expect(isValidEmailFormat("no-reply@mediguide-ai.org")).toBe(true);
     expect(isValidEmailFormat("MediGuide AI <no-reply@mediguide-ai.org>")).toBe(true);
     expect(isValidEmailFormat("not-an-email")).toBe(false);
+    expect(isEmailSandboxSender("MediGuide AI <onboarding@resend.dev>")).toBe(true);
+    expect(isEmailSandboxSender("MediGuide AI <no-reply@mediguide-ai.org>")).toBe(false);
+    expect(normalizeRecipientEmail("  Alice@Example.COM ")).toBe("alice@example.com");
+    expect(() => normalizeRecipientEmail("alice@example.com,bob@example.com")).toThrow(
+      EmailDeliveryError,
+    );
+    expect(() => normalizeRecipientEmail("Alice <alice@example.com>")).toThrow(EmailDeliveryError);
 
+    const prevGmailUser = process.env.GMAIL_USER;
+    const prevGmailPass = process.env.GMAIL_APP_PASSWORD;
     const prevKey = process.env.RESEND_API_KEY;
     const prevFrom = process.env.EMAIL_FROM;
     try {
+      delete process.env.GMAIL_USER;
+      delete process.env.GMAIL_APP_PASSWORD;
       delete process.env.RESEND_API_KEY;
       delete process.env.EMAIL_FROM;
       expect(isEmailConfigured()).toBe(false);
+      expect(getEmailDeliveryProvider()).toBeNull();
 
+      // Optional Resend fallback works when Gmail SMTP is unset
       process.env.RESEND_API_KEY = "re_test_dummy";
       process.env.EMAIL_FROM = "invalid-sender";
       expect(isEmailConfigured()).toBe(false);
 
-      process.env.EMAIL_FROM = "MediGuide AI <no-reply@mediguide-ai.org>";
+      process.env.EMAIL_FROM = "onboarding@resend.dev";
       expect(isEmailConfigured()).toBe(true);
+      expect(getEmailDeliveryProvider()).toBe("resend");
+      expect(isEmailSandboxSender()).toBe(true);
+
+      // Configuring Gmail SMTP supersedes Resend fallback and clears Resend sandbox warning
+      process.env.GMAIL_USER = "sender@gmail.com";
+      process.env.GMAIL_APP_PASSWORD = "abcd efgh ijkl mnop";
+      expect(isEmailConfigured()).toBe(true);
+      expect(getEmailDeliveryProvider()).toBe("gmail");
+      expect(isEmailSandboxSender()).toBe(false);
     } finally {
+      if (prevGmailUser === undefined) delete process.env.GMAIL_USER;
+      else process.env.GMAIL_USER = prevGmailUser;
+      if (prevGmailPass === undefined) delete process.env.GMAIL_APP_PASSWORD;
+      else process.env.GMAIL_APP_PASSWORD = prevGmailPass;
       if (prevKey === undefined) delete process.env.RESEND_API_KEY;
       else process.env.RESEND_API_KEY = prevKey;
       if (prevFrom === undefined) delete process.env.EMAIL_FROM;
@@ -128,9 +162,13 @@ describe("Transactional Email Helper & Resend Safety", () => {
   });
 
   it("throws typed EmailDeliveryError without credentials for verification and password reset", async () => {
+    const prevGmailUser = process.env.GMAIL_USER;
+    const prevGmailPass = process.env.GMAIL_APP_PASSWORD;
     const prevKey = process.env.RESEND_API_KEY;
     const prevFrom = process.env.EMAIL_FROM;
     try {
+      delete process.env.GMAIL_USER;
+      delete process.env.GMAIL_APP_PASSWORD;
       delete process.env.RESEND_API_KEY;
       delete process.env.EMAIL_FROM;
 
@@ -155,7 +193,24 @@ describe("Transactional Email Helper & Resend Safety", () => {
         name: "EmailDeliveryError",
         code: "EMAIL_DELIVERY_NOT_CONFIGURED",
       } satisfies Partial<EmailDeliveryError>);
+
+      // Partial Gmail config also reports EMAIL_DELIVERY_NOT_CONFIGURED
+      process.env.GMAIL_USER = "sender@gmail.com";
+      await expect(
+        sendVerificationEmail({
+          to: "patient@example.com",
+          name: "Patient",
+          url: "http://localhost:3000/api/auth/verify-email?token=test",
+        }),
+      ).rejects.toMatchObject({
+        name: "EmailDeliveryError",
+        code: "EMAIL_DELIVERY_NOT_CONFIGURED",
+      } satisfies Partial<EmailDeliveryError>);
     } finally {
+      if (prevGmailUser === undefined) delete process.env.GMAIL_USER;
+      else process.env.GMAIL_USER = prevGmailUser;
+      if (prevGmailPass === undefined) delete process.env.GMAIL_APP_PASSWORD;
+      else process.env.GMAIL_APP_PASSWORD = prevGmailPass;
       if (prevKey === undefined) delete process.env.RESEND_API_KEY;
       else process.env.RESEND_API_KEY = prevKey;
       if (prevFrom === undefined) delete process.env.EMAIL_FROM;
@@ -291,5 +346,68 @@ describe("Supabase-to-Neon Migration Script Safeguards", () => {
     expect(mod.serializeJsonb(0, null)).toBe("0");
     expect(mod.serializeJsonb(null, "[]")).toBe("[]");
     expect(mod.extractDisplayName({ email: "jane.doe@example.com" })).toBe("jane.doe");
+  });
+});
+
+describe("Google OAuth Configuration Status", () => {
+  it("reports missing credentials clearly and normalizes the callback URL", () => {
+    const prevId = process.env.GOOGLE_CLIENT_ID;
+    const prevSecret = process.env.GOOGLE_CLIENT_SECRET;
+    const prevUrl = process.env.BETTER_AUTH_URL;
+
+    try {
+      delete process.env.GOOGLE_CLIENT_ID;
+      delete process.env.GOOGLE_CLIENT_SECRET;
+      process.env.BETTER_AUTH_URL = "http://localhost:3000/";
+
+      expect(isGoogleOAuthConfigured()).toBe(false);
+      expect(getGoogleOAuthCallbackUrl()).toBe("http://localhost:3000/api/auth/callback/google");
+      expect(getGoogleOAuthStatus()).toEqual({
+        configured: false,
+        missing: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
+        redirectUri: "http://localhost:3000/api/auth/callback/google",
+        reason:
+          "Google OAuth is not configured: missing GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.",
+      });
+
+      // Partial config (only ID set)
+      process.env.GOOGLE_CLIENT_ID = "client-id.apps.googleusercontent.com";
+      expect(isGoogleOAuthConfigured()).toBe(false);
+      expect(getGoogleOAuthStatus()).toEqual({
+        configured: false,
+        missing: ["GOOGLE_CLIENT_SECRET"],
+        redirectUri: "http://localhost:3000/api/auth/callback/google",
+        reason: "Google OAuth is partially configured: missing GOOGLE_CLIENT_SECRET.",
+      });
+
+      // Partial config (only Secret set)
+      delete process.env.GOOGLE_CLIENT_ID;
+      process.env.GOOGLE_CLIENT_SECRET = "client-secret";
+      expect(isGoogleOAuthConfigured()).toBe(false);
+      expect(getGoogleOAuthStatus()).toEqual({
+        configured: false,
+        missing: ["GOOGLE_CLIENT_ID"],
+        redirectUri: "http://localhost:3000/api/auth/callback/google",
+        reason: "Google OAuth is partially configured: missing GOOGLE_CLIENT_ID.",
+      });
+
+      // Fully configured with production origin
+      process.env.GOOGLE_CLIENT_ID = "client-id.apps.googleusercontent.com";
+      process.env.BETTER_AUTH_URL = "https://medi-guide-five.vercel.app/";
+      expect(isGoogleOAuthConfigured()).toBe(true);
+      expect(getGoogleOAuthStatus()).toEqual({
+        configured: true,
+        missing: [],
+        redirectUri: "https://medi-guide-five.vercel.app/api/auth/callback/google",
+        reason: null,
+      });
+    } finally {
+      if (prevId === undefined) delete process.env.GOOGLE_CLIENT_ID;
+      else process.env.GOOGLE_CLIENT_ID = prevId;
+      if (prevSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
+      else process.env.GOOGLE_CLIENT_SECRET = prevSecret;
+      if (prevUrl === undefined) delete process.env.BETTER_AUTH_URL;
+      else process.env.BETTER_AUTH_URL = prevUrl;
+    }
   });
 });

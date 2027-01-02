@@ -48,7 +48,7 @@ function ForgotPasswordPage() {
 
     if (capabilities && !capabilities.emailConfigured) {
       const msg =
-        "Password reset emails cannot be sent because Resend email delivery is not configured on the server yet.";
+        "Password reset emails cannot be sent because email delivery (Gmail SMTP or optional Resend) is not configured on the server yet.";
       setErrorMsg(msg);
       toast.error(msg);
       return;
@@ -92,6 +92,8 @@ function ForgotPasswordPage() {
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />
               <span>
                 Email delivery is not configured on this server yet (missing{" "}
+                <code className="font-mono text-xs">GMAIL_USER</code> /{" "}
+                <code className="font-mono text-xs">GMAIL_APP_PASSWORD</code>, or optional{" "}
                 <code className="font-mono text-xs">RESEND_API_KEY</code> /{" "}
                 <code className="font-mono text-xs">EMAIL_FROM</code>).
               </span>

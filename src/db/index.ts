@@ -41,15 +41,72 @@ async function withConnectRetry<T>(fn: () => Promise<T>): Promise<T> {
   throw lastErr;
 }
 
+function neonLookup(
+  hostname: string,
+  options: dns.LookupOptions,
+  callback: (
+    err: NodeJS.ErrnoException | null,
+    address: string | dns.LookupAddress[],
+    family?: number,
+  ) => void,
+): void {
+  const opts = typeof options === "function" ? {} : options;
+  const cb = typeof options === "function" ? (options as unknown as typeof callback) : callback;
+
+  dns.lookup(hostname, opts, (err, address, family) => {
+    if (!err) {
+      cb(null, address, family);
+      return;
+    }
+    const resolver = new dns.Resolver();
+    resolver.setServers(["1.1.1.1", "8.8.8.8"]);
+    resolver.resolve4(hostname, (rErr, addresses) => {
+      if (rErr || !addresses || addresses.length === 0) {
+        cb(err, "");
+        return;
+      }
+      if (opts?.all) {
+        cb(
+          null,
+          addresses.map((addr) => ({ address: addr, family: 4 })),
+        );
+      } else {
+        cb(null, addresses[0], 4);
+      }
+    });
+  });
+}
+
+type WsClientOptionsWithLookup = ws.ClientOptions & { lookup?: typeof neonLookup };
+
+class NeonResilientWebSocket extends ws {
+  constructor(
+    address: string | URL,
+    protocols?: string | string[] | WsClientOptionsWithLookup,
+    options?: WsClientOptionsWithLookup,
+  ) {
+    if (protocols && typeof protocols === "object" && !Array.isArray(protocols)) {
+      super(address, {
+        ...protocols,
+        lookup: protocols.lookup ?? neonLookup,
+      } as ws.ClientOptions);
+    } else {
+      super(address, protocols, {
+        ...options,
+        lookup: options?.lookup ?? neonLookup,
+      } as ws.ClientOptions);
+    }
+  }
+}
+
 function createNeonDb(): NeonDatabase<typeof schema> {
   // Prefer IPv4 DNS results so local dual-stack/router resolvers do not stall or fail on IPv6 WebSocket upgrades
   if (typeof dns.setDefaultResultOrder === "function") {
     dns.setDefaultResultOrder("ipv4first");
   }
 
-  // Use standard Node `ws` TLS WebSocket client instead of Node's built-in undici WebSocket,
-  // which intermittently fails Neon WebSocket handshakes on Node 22+/26+
-  neonConfig.webSocketConstructor = ws;
+  // Use standard Node `ws` TLS WebSocket client with public-DNS fallback when local OS/router DNS fails
+  neonConfig.webSocketConstructor = NeonResilientWebSocket;
 
   const connectionString = process.env.DATABASE_URL?.trim();
   if (!connectionString) {

@@ -143,7 +143,7 @@ function SymptomsPage() {
       </div>
 
       {/* Stepper */}
-      <ol className="grid grid-cols-4 gap-2 text-xs">
+      <ol className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
         {[
           { n: 1, label: "1. Symptoms" },
           { n: 2, label: "2. Timeline & Severity" },

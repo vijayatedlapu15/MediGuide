@@ -47,7 +47,7 @@ function AdminPage() {
         <h1 className="text-2xl font-semibold tracking-tight">Admin Dashboard</h1>
         <p className="text-sm text-muted-foreground">Audit log (latest 100 entries).</p>
       </div>
-      <div className="rounded-xl border bg-card overflow-hidden">
+      <div className="rounded-xl border bg-card overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="bg-muted text-xs uppercase text-muted-foreground">
             <tr>

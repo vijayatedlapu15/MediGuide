@@ -58,7 +58,7 @@ export function AuthCard({
     if (!EMAIL_RE.test(targetEmail)) return;
     if (capabilities && !capabilities.emailConfigured) {
       const msg =
-        "Verification email delivery is not configured on the server yet (missing RESEND_API_KEY / EMAIL_FROM).";
+        "Verification email delivery is not configured on the server yet (missing GMAIL_USER / GMAIL_APP_PASSWORD or fallback RESEND_API_KEY / EMAIL_FROM).";
       setErrorMsg(msg);
       toast.error(msg);
       return;
@@ -119,12 +119,35 @@ export function AuthCard({
     try {
       if (mode === "signup") {
         const displayName = name.trim() || trimmedEmail.split("@")[0];
-        const { data, error } = await authClient.signUp.email({
-          email: trimmedEmail,
-          password,
-          name: displayName,
-          callbackURL: `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeRedirect)}`,
-        });
+        let verificationEmailStatus: "sent" | "failed" | "skipped" | null = null;
+        let verificationEmailError: string | null = null;
+        const { data, error } = await authClient.signUp.email(
+          {
+            email: trimmedEmail,
+            password,
+            name: displayName,
+            callbackURL: `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeRedirect)}`,
+          },
+          {
+            onSuccess(ctx) {
+              const status = ctx.response.headers.get("x-mediguide-verification-email");
+              if (status === "sent" || status === "failed" || status === "skipped") {
+                verificationEmailStatus = status;
+              }
+              const rawErr = ctx.response.headers.get("x-mediguide-verification-error");
+              if (status === "failed") {
+                try {
+                  verificationEmailError = rawErr
+                    ? decodeURIComponent(rawErr)
+                    : "Verification email could not be delivered right now.";
+                } catch {
+                  verificationEmailError =
+                    rawErr || "Verification email could not be delivered right now.";
+                }
+              }
+            },
+          },
+        );
 
         if (error) {
           const code = error.code ?? "";
@@ -152,14 +175,24 @@ export function AuthCard({
         setNeedsVerificationEmail(trimmedEmail);
         if (capabilities && !capabilities.emailConfigured) {
           setErrorMsg(
-            "Your account was created, but email delivery is not configured on the server yet (missing RESEND_API_KEY / EMAIL_FROM). Verification email could not be sent.",
+            "Your account was created, but email delivery is not configured on the server yet (missing GMAIL_USER / GMAIL_APP_PASSWORD or fallback RESEND_API_KEY / EMAIL_FROM). Verification email could not be sent.",
           );
           toast.warning("Account created — email delivery is not configured on the server.");
-        } else {
+        } else if (verificationEmailError || verificationEmailStatus === "failed") {
+          setErrorMsg(
+            `Your account was created for ${trimmedEmail}, but the verification email could not be sent: ${verificationEmailError ?? "Email delivery failed."}`,
+          );
+          toast.error("Account created, but verification email failed to send.");
+        } else if (verificationEmailStatus === "sent") {
           setInfoMsg(
             `Account created! We sent a verification link to ${trimmedEmail}. Please confirm your email before signing in.`,
           );
           toast.success("Account created — check your email to verify your address.");
+        } else {
+          setErrorMsg(
+            `No verification email was dispatched for ${trimmedEmail}. If you previously registered this email without verifying it, click "Resend verification email" below (or sign in / reset your password if already verified).`,
+          );
+          toast.info("No automatic email sent — use Resend verification email if unverified.");
         }
       } else {
         const { data, error } = await authClient.signIn.email({
@@ -217,8 +250,9 @@ export function AuthCard({
     setInfoMsg(null);
 
     if (capabilities && !capabilities.googleOAuthEnabled) {
-      const msg =
-        "Google sign-in is not currently configured on the server. Please sign in with email and password.";
+      const msg = capabilities.googleOAuthStatus?.reason
+        ? `${capabilities.googleOAuthStatus.reason} Please sign in with email and password.`
+        : "Google sign-in is not currently configured on the server. Please sign in with email and password.";
       setErrorMsg(msg);
       toast.error(msg);
       return;
@@ -257,6 +291,22 @@ export function AuthCard({
           ? "Sign in to continue to MediGuide AI."
           : "Educational health guidance — never a substitute for a clinician."}
       </p>
+
+      {mode === "signup" && capabilities?.emailConfigured && capabilities.emailSandboxOnly && (
+        <div
+          role="note"
+          className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden />
+          <span>
+            Email sender is currently using Resend's testing domain (
+            <code className="font-mono">@resend.dev</code>). Verification emails can only reach the
+            Resend account owner until Gmail SMTP (<code className="font-mono">GMAIL_USER</code> /{" "}
+            <code className="font-mono">GMAIL_APP_PASSWORD</code>) or a verified custom domain is
+            configured.
+          </span>
+        </div>
+      )}
 
       {errorMsg && (
         <div
@@ -316,7 +366,10 @@ export function AuthCard({
         type="button"
         onClick={handleGoogle}
         disabled={loading}
-        className="mt-6 flex h-10 w-full items-center justify-center gap-2 rounded-md border bg-background text-sm font-medium hover:bg-muted disabled:opacity-60"
+        aria-disabled={capabilities ? !capabilities.googleOAuthEnabled : undefined}
+        className={`mt-6 flex h-10 w-full items-center justify-center gap-2 rounded-md border bg-background text-sm font-medium hover:bg-muted disabled:opacity-60 ${
+          capabilities && !capabilities.googleOAuthEnabled ? "opacity-75" : ""
+        }`}
       >
         <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden>
           <path
@@ -338,6 +391,18 @@ export function AuthCard({
         </svg>
         Continue with Google
       </button>
+
+      {capabilities && !capabilities.googleOAuthEnabled && (
+        <p
+          role="status"
+          className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-muted-foreground"
+        >
+          Google Sign-In is unavailable:{" "}
+          {capabilities.googleOAuthStatus?.reason ??
+            "missing GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server."}{" "}
+          Email and password sign-in remain active.
+        </p>
+      )}
 
       <div className="my-6 flex items-center gap-3 text-xs text-muted-foreground">
         <span className="h-px flex-1 bg-border" /> or {mode === "signin" ? "sign in" : "sign up"}{" "}

@@ -8,13 +8,17 @@ This document covers data migration, verification, Vercel deployment environment
 
 Before migrating production users or deploying to production, configure these external provider credentials:
 
-1. **Resend (Email verification & Password reset)**
-   - Create an API key in [Resend](https://resend.com/api-keys).
-   - Add and verify your sending domain in **Resend → Domains** (configure the DNS SPF/DKIM TXT/MX records). Sending to external users requires a verified domain in `EMAIL_FROM`.
-   - Set these variables in `.env` (local) and **Vercel Project Settings → Environment Variables** (production/preview):
-     - `RESEND_API_KEY`: Server-side Resend API key (`re_...`)
-     - `EMAIL_FROM`: Verified sender identity (e.g. `MediGuide AI <no-reply@yourdomain.com>`)
-     - `EMAIL_REPLY_TO` _(optional)_: Support address for replies (e.g. `support@yourdomain.com`)
+1. **Email Delivery (Gmail SMTP — Free, Any Recipient — or Optional Resend Fallback)**
+   - **Recommended (Gmail SMTP via Nodemailer):**
+     - Enable **2-Step Verification** on the Google Account you want to send from.
+     - Generate a 16-character **App Password** under **Google Account → Security → 2-Step Verification → App passwords**.
+     - Set these server-side environment variables in `.env` (local) and **Vercel Project Settings → Environment Variables**:
+       - `GMAIL_USER`: Your Gmail address (e.g. `yourname@gmail.com`)
+       - `GMAIL_APP_PASSWORD`: Your 16-character Google App Password (never your regular Gmail password)
+       - `EMAIL_FROM` _(optional)_: Defaults to `MediGuide AI <GMAIL_USER>`
+       - `EMAIL_REPLY_TO` _(optional)_: Support address for replies
+   - **Optional Resend Fallback** (only used if `GMAIL_USER` / `GMAIL_APP_PASSWORD` are unset):
+     - Set `RESEND_API_KEY` and a verified-domain `EMAIL_FROM`. Note that Resend's `@resend.dev` test sender only delivers to the Resend account owner.
 
 2. **Google OAuth (Continue with Google)**
    - In Google Cloud Console → APIs & Services → Credentials → OAuth 2.0 Client IDs:
@@ -94,8 +98,10 @@ Configure all of the following in **Vercel Project Settings → Environment Vari
 | `BETTER_AUTH_SECRET`    | Server            | 32+ byte random secret (`openssl rand -base64 32`) — distinct from dev                                      |
 | `BETTER_AUTH_URL`       | Server            | Canonical HTTPS origin (e.g. `https://medi-guide-five.vercel.app`)                                          |
 | `VITE_BETTER_AUTH_URL`  | Client (optional) | Usually leave unset or set to canonical origin so same-origin `/api/auth` works across preview & production |
-| `RESEND_API_KEY`        | Server            | Resend API key for verification & reset emails                                                              |
-| `EMAIL_FROM`            | Server            | Verified Resend sender (`MediGuide AI <no-reply@yourdomain.com>`)                                           |
+| `GMAIL_USER`            | Server            | Gmail address for Nodemailer SMTP verification & password reset emails                                      |
+| `GMAIL_APP_PASSWORD`    | Server            | 16-char Google App Password (requires 2-Step Verification)                                                  |
+| `RESEND_API_KEY`        | Server (optional) | Optional Resend fallback API key when Gmail SMTP is unset                                                   |
+| `EMAIL_FROM`            | Server (optional) | Sender header (defaults to `MediGuide AI <GMAIL_USER>`; required for Resend fallback)                       |
 | `EMAIL_REPLY_TO`        | Server (optional) | Reply-To address for transactional auth emails                                                              |
 | `GOOGLE_CLIENT_ID`      | Server            | Google OAuth 2.0 Client ID                                                                                  |
 | `GOOGLE_CLIENT_SECRET`  | Server            | Google OAuth 2.0 Client Secret                                                                              |

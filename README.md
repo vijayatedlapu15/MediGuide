@@ -6,7 +6,7 @@ AI-powered healthcare education and appointment preparation platform.
 
 ## Key Features
 
-- **Authentication & Privacy Controls:** Email/password registration and login via Better Auth, duplicate-account detection, Resend-backed email verification & password reset flows, Google OAuth support, HTTP-only session cookies, protected routes, JSON data export, and full account/health-data deletion.
+- **Authentication & Privacy Controls:** Email/password registration and login via Better Auth, duplicate-account detection, Gmail SMTP / Resend email verification & password reset flows, Google OAuth support, HTTP-only session cookies, protected routes, JSON data export, and full account/health-data deletion.
 - **AI Health Assistant:** Natural-language educational Q&A backed by server-side AI API calls (`GEMINI_API_KEY` or `OPENAI_API_KEY`), structured responses, plain-language explanations, safety triage, emergency red-flag detection, and persistent conversation history.
 - **Guided Symptom Information:** Multi-step symptom intake wizard covering symptom selection, duration, severity, associated symptoms, and immediate emergency warning-sign escalation.
 - **Medication Information:** Searches official U.S. FDA Drug Label (OpenFDA) and NLM RxNorm data for uses, side effects, precautions, and potential interactions, with lookup history and zero fabricated facts.
@@ -18,7 +18,7 @@ AI-powered healthcare education and appointment preparation platform.
 - **Framework:** React 19, TypeScript, TanStack Start & TanStack Router, TanStack Query
 - **Styling:** Tailwind CSS v4, Radix UI / Lucide Icons, Sonner
 - **Authentication & Database:** Better Auth (HTTP-only session cookies, legacy bcrypt + scrypt verification), Drizzle ORM, Neon Serverless PostgreSQL
-- **Transactional Email:** Resend
+- **Transactional Email:** Nodemailer + Gmail SMTP (primary, free for any recipient) with optional Resend fallback
 - **Document & PDF Processing:** `pdfjs-dist`, `tesseract.js` (OCR), `jspdf` (PDF generation)
 - **External Medical References:** OpenFDA Drug Label API, NLM RxNorm API, Google Gemini / OpenAI-compatible AI APIs
 
@@ -61,36 +61,46 @@ AI-powered healthcare education and appointment preparation platform.
 
 ## Environment Variables
 
-| Variable                | Scope             | Description                                                             |
-| ----------------------- | ----------------- | ----------------------------------------------------------------------- |
-| `DATABASE_URL`          | Server            | Neon PostgreSQL pooled connection string (`-pooler...sslmode=require`)  |
-| `DATABASE_URL_UNPOOLED` | Server / CLI      | Neon PostgreSQL direct connection string (used for Drizzle migrations)  |
-| `BETTER_AUTH_SECRET`    | Server            | 32+ byte random secret for Better Auth session signing & encryption     |
-| `BETTER_AUTH_URL`       | Server            | Canonical app origin (`http://localhost:3000` locally, HTTPS in prod)   |
-| `VITE_BETTER_AUTH_URL`  | Client (optional) | Optional explicit Better Auth base URL (defaults to current origin)     |
-| `RESEND_API_KEY`        | Server            | Resend API key for email verification and password reset emails         |
-| `EMAIL_FROM`            | Server            | Verified sender address (e.g. `MediGuide AI <no-reply@yourdomain.com>`) |
-| `EMAIL_REPLY_TO`        | Server (optional) | Reply-To address for transactional auth emails                          |
-| `GOOGLE_CLIENT_ID`      | Server (optional) | Google OAuth 2.0 Client ID                                              |
-| `GOOGLE_CLIENT_SECRET`  | Server (optional) | Google OAuth 2.0 Client Secret                                          |
-| `GEMINI_API_KEY`        | Server            | Google Gemini API key for AI Assistant (or use `OPENAI_API_KEY`)        |
-| `GEMINI_MODEL`          | Server (optional) | Defaults to `gemini-2.5-flash`                                          |
-| `OPENAI_API_KEY`        | Server (optional) | OpenAI-compatible API key (fallback if `GEMINI_API_KEY` is unset)       |
-| `OPENAI_BASE_URL`       | Server (optional) | Defaults to `https://api.openai.com/v1`                                 |
-| `OPENAI_MODEL`          | Server (optional) | Defaults to `gpt-4o-mini`                                               |
-| `VITE_APP_URL`          | Public (optional) | Canonical site URL for `sitemap.xml` and trusted origins                |
+| Variable                | Scope             | Description                                                                   |
+| ----------------------- | ----------------- | ----------------------------------------------------------------------------- |
+| `DATABASE_URL`          | Server            | Neon PostgreSQL pooled connection string (`-pooler...sslmode=require`)        |
+| `DATABASE_URL_UNPOOLED` | Server / CLI      | Neon PostgreSQL direct connection string (used for Drizzle migrations)        |
+| `BETTER_AUTH_SECRET`    | Server            | 32+ byte random secret for Better Auth session signing & encryption           |
+| `BETTER_AUTH_URL`       | Server            | Canonical app origin (`http://localhost:3000` locally, HTTPS in prod)         |
+| `VITE_BETTER_AUTH_URL`  | Client (optional) | Optional explicit Better Auth base URL (defaults to current origin)           |
+| `GMAIL_USER`            | Server            | Gmail address used for free Nodemailer SMTP verification & reset emails       |
+| `GMAIL_APP_PASSWORD`    | Server            | 16-char Google App Password (requires 2-Step Verification on Google)          |
+| `RESEND_API_KEY`        | Server (optional) | Optional Resend API key fallback when Gmail SMTP is not configured            |
+| `EMAIL_FROM`            | Server (optional) | Sender address (defaults to `MediGuide AI <GMAIL_USER>`; required for Resend) |
+| `EMAIL_REPLY_TO`        | Server (optional) | Reply-To address for transactional auth emails                                |
+| `GOOGLE_CLIENT_ID`      | Server (optional) | Google OAuth 2.0 Client ID                                                    |
+| `GOOGLE_CLIENT_SECRET`  | Server (optional) | Google OAuth 2.0 Client Secret                                                |
+| `GEMINI_API_KEY`        | Server            | Google Gemini API key for AI Assistant (or use `OPENAI_API_KEY`)              |
+| `GEMINI_MODEL`          | Server (optional) | Defaults to `gemini-2.5-flash`                                                |
+| `OPENAI_API_KEY`        | Server (optional) | OpenAI-compatible API key (fallback if `GEMINI_API_KEY` is unset)             |
+| `OPENAI_BASE_URL`       | Server (optional) | Defaults to `https://api.openai.com/v1`                                       |
+| `OPENAI_MODEL`          | Server (optional) | Defaults to `gpt-4o-mini`                                                     |
+| `VITE_APP_URL`          | Public (optional) | Canonical site URL for `sitemap.xml` and trusted origins                      |
 
 ## Architecture Overview
 
-- **Authentication & Sessions (`src/lib/auth.ts`, `src/routes/api/auth/$.ts`):** Better Auth using Drizzle ORM (`user`, `session`, `account`, `verification`) with UUID primary keys, HTTP-only cookies, CSRF/Origin checks, dual `bcryptjs` + scrypt password verification, Resend verification/reset emails, and Google OAuth with trusted-provider account linking.
+- **Authentication & Sessions (`src/lib/auth.ts`, `src/routes/api/auth/$.ts`):** Better Auth using Drizzle ORM (`user`, `session`, `account`, `verification`) with UUID primary keys, HTTP-only cookies, CSRF/Origin checks, dual `bcryptjs` + scrypt password verification, Gmail SMTP (with optional Resend fallback) verification/reset emails, and Google OAuth with trusted-provider account linking.
 - **Database & Server Functions (`src/db/schema.ts`, `src/lib/*.functions.ts`):** All protected health data (`profiles`, `user_roles`, `chat_sessions`, `chat_messages`, `appointments`, `lab_results`, `medication_lookups`, `audit_log`) lives in Neon PostgreSQL (`@neondatabase/serverless`) behind `requireAuth` / `requireAdmin` server middleware with strict per-user `userId` scoping.
 
-## Google OAuth Redirect URIs
+## Google OAuth Setup (Continue with Google)
 
-When enabling Google Sign-In in Google Cloud Console, register:
+Google Sign-In uses Better Auth's built-in Google social provider (`src/lib/auth.ts`) and requires `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `BETTER_AUTH_URL` on the server. When either credential is unset, Google Sign-In stays disabled with a clear status indicator while email/password authentication remains active.
 
-- Local development: `http://localhost:3000/api/auth/callback/google`
-- Production: `https://<your-production-domain>/api/auth/callback/google`
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and select or create a project.
+2. Go to **APIs & Services -> OAuth consent screen**, configure your app name (`MediGuide AI`), user support email, and developer contact email (add your email under **Test users** while in Testing mode).
+3. Go to **APIs & Services -> Credentials -> Create Credentials -> OAuth client ID** and choose **Web application**.
+4. Under **Authorized JavaScript origins**, add:
+   - Local development: `http://localhost:3000`
+   - Production: `https://<your-production-domain>`
+5. Under **Authorized redirect URIs**, add:
+   - Local development: `http://localhost:3000/api/auth/callback/google`
+   - Production: `https://<your-production-domain>/api/auth/callback/google`
+6. Copy the **Client ID** and **Client Secret** into local `.env` (and your Vercel Environment Variables for production) as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, then restart the dev server.
 
 ## Data Migration & Vercel Deployment
 

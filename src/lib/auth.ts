@@ -1,7 +1,7 @@
 import bcrypt from "bcryptjs";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { db } from "@/db";
@@ -14,7 +14,26 @@ import {
   users,
   verifications,
 } from "@/db/schema";
-import { EmailDeliveryError, sendResetPasswordEmail, sendVerificationEmail } from "./email.server";
+import {
+  EmailDeliveryError,
+  getEmailDeliveryProvider,
+  isEmailSandboxSender,
+  sendResetPasswordEmail,
+  sendVerificationEmail,
+} from "./email.server";
+
+// Transient per-signup delivery outcome tracking (60s TTL, consumed immediately in hooks.after)
+const recentSignupEmailOutcomes = new Map<
+  string,
+  { status: "sent" | "failed"; error?: string; at: number }
+>();
+
+function pruneExpiredSignupOutcomes() {
+  const cutoff = Date.now() - 60_000;
+  for (const [k, v] of recentSignupEmailOutcomes) {
+    if (v.at < cutoff) recentSignupEmailOutcomes.delete(k);
+  }
+}
 
 function normalizeOrigin(raw: string | undefined): string | undefined {
   const trimmed = raw?.trim();
@@ -52,9 +71,48 @@ function getTrustedOrigins(): string[] {
   ];
 }
 
-export function isGoogleOAuthConfigured(): boolean {
-  return Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
+export type GoogleOAuthMissingKey = "GOOGLE_CLIENT_ID" | "GOOGLE_CLIENT_SECRET";
+
+export interface GoogleOAuthStatus {
+  configured: boolean;
+  missing: GoogleOAuthMissingKey[];
+  redirectUri: string;
+  reason: string | null;
 }
+
+export function getGoogleOAuthCallbackUrl(): string {
+  return `${getBaseUrl()}/api/auth/callback/google`;
+}
+
+export function getGoogleOAuthStatus(): GoogleOAuthStatus {
+  const missing: GoogleOAuthMissingKey[] = [];
+  if (!process.env.GOOGLE_CLIENT_ID?.trim()) {
+    missing.push("GOOGLE_CLIENT_ID");
+  }
+  if (!process.env.GOOGLE_CLIENT_SECRET?.trim()) {
+    missing.push("GOOGLE_CLIENT_SECRET");
+  }
+  const configured = missing.length === 0;
+  const redirectUri = getGoogleOAuthCallbackUrl();
+  const reason = configured
+    ? null
+    : missing.length === 1
+      ? `Google OAuth is partially configured: missing ${missing[0]}.`
+      : "Google OAuth is not configured: missing GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.";
+
+  return {
+    configured,
+    missing,
+    redirectUri,
+    reason,
+  };
+}
+
+export function isGoogleOAuthConfigured(): boolean {
+  return getGoogleOAuthStatus().configured;
+}
+
+let lastLoggedGoogleOAuthReason: string | null = null;
 
 async function deliverAuthEmail(sendFn: () => Promise<void>): Promise<void> {
   try {
@@ -73,6 +131,20 @@ async function deliverAuthEmail(sendFn: () => Promise<void>): Promise<void> {
 export function createBetterAuth() {
   const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
   const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+  const googleStatus = getGoogleOAuthStatus();
+
+  if (!googleStatus.configured && googleStatus.reason !== lastLoggedGoogleOAuthReason) {
+    lastLoggedGoogleOAuthReason = googleStatus.reason;
+    if (googleStatus.missing.length === 1) {
+      console.warn(
+        `[Auth] ${googleStatus.reason} Google Sign-In remains disabled until both credentials are set.`,
+      );
+    } else {
+      console.info(`[Auth] ${googleStatus.reason} Email/password authentication remains active.`);
+    }
+  } else if (googleStatus.configured) {
+    lastLoggedGoogleOAuthReason = null;
+  }
 
   return betterAuth({
     appName: "MediGuide AI",
@@ -137,13 +209,57 @@ export function createBetterAuth() {
       autoSignInAfterVerification: true,
       expiresIn: 3600,
       sendVerificationEmail: async ({ user, url }) => {
-        await deliverAuthEmail(() =>
-          sendVerificationEmail({
-            to: user.email,
-            name: user.name,
-            url,
-          }),
-        );
+        const recipient = user.email?.trim().toLowerCase();
+        if (!recipient) {
+          throw APIError.fromStatus("BAD_REQUEST", {
+            message: "Missing recipient email address for verification email.",
+          });
+        }
+        recentSignupEmailOutcomes.delete(recipient);
+        try {
+          await deliverAuthEmail(() =>
+            sendVerificationEmail({
+              to: recipient,
+              name: user.name,
+              url,
+            }),
+          );
+          pruneExpiredSignupOutcomes();
+          recentSignupEmailOutcomes.set(recipient, { status: "sent", at: Date.now() });
+          console.info("[Auth] Verification email confirmed", {
+            userId: user.id,
+            provider: getEmailDeliveryProvider(),
+          });
+        } catch (err) {
+          pruneExpiredSignupOutcomes();
+          const msg =
+            err instanceof Error
+              ? err.message
+              : "Verification email could not be delivered right now.";
+          recentSignupEmailOutcomes.set(recipient, {
+            status: "failed",
+            error: msg,
+            at: Date.now(),
+          });
+          console.error("[Auth] Verification email delivery failed", {
+            userId: user.id,
+            provider: getEmailDeliveryProvider(),
+            message: msg,
+          });
+          try {
+            await db.insert(auditLog).values({
+              userId: user.id,
+              action: "verification_email_failed",
+              meta: {
+                source: "better_auth",
+                sandboxSender: isEmailSandboxSender(),
+              },
+            });
+          } catch {
+            // Never mask delivery error with secondary audit insert error
+          }
+          throw err;
+        }
       },
       afterEmailVerification: async (user) => {
         await db.insert(auditLog).values({
@@ -154,7 +270,7 @@ export function createBetterAuth() {
       },
     },
     socialProviders:
-      googleClientId && googleClientSecret
+      googleStatus.configured && googleClientId && googleClientSecret
         ? {
             google: {
               clientId: googleClientId,
@@ -199,6 +315,34 @@ export function createBetterAuth() {
           },
         },
       },
+    },
+    hooks: {
+      after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path !== "/sign-up/email") return;
+        const email =
+          ctx.body && typeof ctx.body === "object" && "email" in ctx.body
+            ? String((ctx.body as { email?: unknown }).email ?? "")
+                .trim()
+                .toLowerCase()
+            : "";
+        if (!email) return;
+        const outcome = recentSignupEmailOutcomes.get(email);
+        recentSignupEmailOutcomes.delete(email);
+        if (outcome?.status === "sent") {
+          ctx.setHeader("x-mediguide-verification-email", "sent");
+        } else if (outcome?.status === "failed") {
+          ctx.setHeader("x-mediguide-verification-email", "failed");
+          ctx.setHeader(
+            "x-mediguide-verification-error",
+            encodeURIComponent(outcome.error ?? "Verification email could not be delivered."),
+          );
+        } else {
+          ctx.setHeader("x-mediguide-verification-email", "skipped");
+          console.info(
+            "[Auth] Signup completed without dispatching a new verification email (likely duplicate registration for existing account)",
+          );
+        }
+      }),
     },
     plugins: [
       // Must remain the last plugin so TanStack Start commits response cookies cleanly

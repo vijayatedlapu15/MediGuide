@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
@@ -50,6 +51,12 @@ const runTag = crypto.randomBytes(4).toString("hex");
 const emailA = `vitest-a-${runTag}@example.com`;
 const emailB = `vitest-b-${runTag}@example.com`;
 const emailC = `vitest-c-${runTag}@example.com`;
+const emailRegA = `vitest-rega-${runTag}@example.com`;
+const emailRegB = `vitest-regb-${runTag}@example.com`;
+const emailRegC = `vitest-regc-${runTag}@example.com`;
+const emailSmtpA = `vitest-smtpa-${runTag}@example.com`;
+const emailSmtpB = `vitest-smtpb-${runTag}@example.com`;
+const emailSmtpErr = `vitest-smtperr-${runTag}@example.com`;
 const passwordA = "LegacyPass!1234";
 const passwordB = "ScryptPass!5678";
 const passwordC = "SignupPass!9012";
@@ -123,6 +130,12 @@ describe("Neon + Better Auth Integration & Security Tests", () => {
       await db.delete(users).where(eq(users.id, userIdC));
     }
     await db.delete(users).where(eq(users.email, emailC));
+    await db.delete(users).where(eq(users.email, emailRegA));
+    await db.delete(users).where(eq(users.email, emailRegB));
+    await db.delete(users).where(eq(users.email, emailRegC));
+    await db.delete(users).where(eq(users.email, emailSmtpA));
+    await db.delete(users).where(eq(users.email, emailSmtpB));
+    await db.delete(users).where(eq(users.email, emailSmtpErr));
   });
 
   it("serves /api/auth/ok and null session for unauthenticated requests", async () => {
@@ -196,11 +209,15 @@ describe("Neon + Better Auth Integration & Security Tests", () => {
     expect(await afterSignOut.json()).toBeNull();
   });
 
-  it("handles missing Resend config safely on resend verification and password reset requests", async () => {
+  it("handles missing email config safely on resend verification and password reset requests", async () => {
     const auth = getAuth();
+    const prevGmailUser = process.env.GMAIL_USER;
+    const prevGmailPass = process.env.GMAIL_APP_PASSWORD;
     const prevKey = process.env.RESEND_API_KEY;
     const prevFrom = process.env.EMAIL_FROM;
     try {
+      delete process.env.GMAIL_USER;
+      delete process.env.GMAIL_APP_PASSWORD;
       delete process.env.RESEND_API_KEY;
       delete process.env.EMAIL_FROM;
 
@@ -218,7 +235,7 @@ describe("Neon + Better Auth Integration & Security Tests", () => {
       expect(resendRes.status).toBe(503);
       const resendJson = (await resendRes.json()) as { code?: string; message?: string };
       expect(resendJson.code).toBe("EMAIL_DELIVERY_NOT_CONFIGURED");
-      expect(resendJson.message).toContain("RESEND_API_KEY");
+      expect(resendJson.message).toContain("GMAIL_USER");
 
       // Verified user A requesting password reset completes safely without crashing or leaking secrets
       // (Better Auth runs sendResetPassword inside runInBackgroundOrAwait to prevent email enumeration)
@@ -236,6 +253,10 @@ describe("Neon + Better Auth Integration & Security Tests", () => {
       const resetReqJson = (await resetReqRes.json()) as { status?: boolean; message?: string };
       expect(resetReqJson.status).toBe(true);
     } finally {
+      if (prevGmailUser === undefined) delete process.env.GMAIL_USER;
+      else process.env.GMAIL_USER = prevGmailUser;
+      if (prevGmailPass === undefined) delete process.env.GMAIL_APP_PASSWORD;
+      else process.env.GMAIL_APP_PASSWORD = prevGmailPass;
       if (prevKey === undefined) delete process.env.RESEND_API_KEY;
       else process.env.RESEND_API_KEY = prevKey;
       if (prevFrom === undefined) delete process.env.EMAIL_FROM;
@@ -279,6 +300,7 @@ describe("Neon + Better Auth Integration & Security Tests", () => {
     );
     // With requireEmailVerification: true, Better Auth mitigates email enumeration with a synthetic token:null response
     expect(dupRes.status).toBe(200);
+    expect(dupRes.headers.get("x-mediguide-verification-email")).toBe("skipped");
     const dupBody = (await dupRes.json()) as { token: string | null };
     expect(dupBody.token).toBeNull();
 
@@ -664,6 +686,401 @@ describe("Neon + Better Auth Integration & Security Tests", () => {
       else process.env.GOOGLE_CLIENT_ID = prevId;
       if (prevSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
       else process.env.GOOGLE_CLIENT_SECRET = prevSecret;
+    }
+  });
+
+  it("sends verification emails via optional Resend fallback to each account's own email and surfaces rejections", async () => {
+    const auth = createBetterAuth();
+    const prevGmailUser = process.env.GMAIL_USER;
+    const prevGmailPass = process.env.GMAIL_APP_PASSWORD;
+    const prevKey = process.env.RESEND_API_KEY;
+    const prevFrom = process.env.EMAIL_FROM;
+    const originalFetch = globalThis.fetch;
+
+    const capturedPayloads: Array<{
+      from: string;
+      to: string | string[];
+      subject: string;
+      text?: string;
+    }> = [];
+    let simulateSandboxRejection = false;
+
+    try {
+      delete process.env.GMAIL_USER;
+      delete process.env.GMAIL_APP_PASSWORD;
+      process.env.RESEND_API_KEY = "re_test_regression_key";
+      process.env.EMAIL_FROM = "MediGuide AI <no-reply@mediguide-ai.org>";
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (reqUrl.startsWith("https://api.resend.com/emails")) {
+          const bodyStr =
+            typeof init?.body === "string"
+              ? init.body
+              : input instanceof Request
+                ? await input.clone().text()
+                : "{}";
+          const payload = JSON.parse(bodyStr) as {
+            from: string;
+            to: string | string[];
+            subject: string;
+            text?: string;
+          };
+          capturedPayloads.push(payload);
+
+          if (simulateSandboxRejection) {
+            return new Response(
+              JSON.stringify({
+                statusCode: 403,
+                name: "validation_error",
+                message:
+                  "You can only send testing emails to your own email address (owner@example.com). To send emails to other recipients, please verify a domain.",
+              }),
+              { status: 403, headers: { "content-type": "application/json" } },
+            );
+          }
+
+          return new Response(JSON.stringify({ id: `email_${capturedPayloads.length}` }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return originalFetch(input, init);
+      }) as typeof fetch;
+
+      // 1. Register Account A with distinct email
+      const resA = await auth.handler(
+        new Request("http://localhost:3000/api/auth/sign-up/email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailRegA,
+            password: passwordC,
+            name: "Account A",
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(resA.status).toBe(200);
+      expect(resA.headers.get("x-mediguide-verification-email")).toBe("sent");
+      expect(resA.headers.get("x-mediguide-verification-error")).toBeNull();
+
+      // 2. Register Account B immediately after Account A with a completely different email
+      const resB = await auth.handler(
+        new Request("http://localhost:3000/api/auth/sign-up/email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailRegB.toUpperCase(),
+            password: passwordC,
+            name: "Account B",
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(resB.status).toBe(200);
+      expect(resB.headers.get("x-mediguide-verification-email")).toBe("sent");
+      expect(resB.headers.get("x-mediguide-verification-error")).toBeNull();
+
+      // Verify each Resend request targeted strictly that account's own email (never Account A's email or EMAIL_FROM)
+      expect(capturedPayloads).toHaveLength(2);
+      const toA = Array.isArray(capturedPayloads[0].to)
+        ? capturedPayloads[0].to
+        : [capturedPayloads[0].to];
+      const toB = Array.isArray(capturedPayloads[1].to)
+        ? capturedPayloads[1].to
+        : [capturedPayloads[1].to];
+      expect(toA).toEqual([emailRegA]);
+      expect(toB).toEqual([emailRegB]);
+      expect(toB).not.toContain(emailRegA);
+      expect(capturedPayloads[0].from).toBe("MediGuide AI <no-reply@mediguide-ai.org>");
+      expect(capturedPayloads[1].from).toBe("MediGuide AI <no-reply@mediguide-ai.org>");
+
+      // Verify each verification email JWT token corresponds to its own email
+      const tokenA = capturedPayloads[0].text?.match(/token=([^&\s]+)/)?.[1];
+      const tokenB = capturedPayloads[1].text?.match(/token=([^&\s]+)/)?.[1];
+      expect(tokenA).toBeTruthy();
+      expect(tokenB).toBeTruthy();
+      const claimsA = JSON.parse(
+        Buffer.from(tokenA!.split(".")[1], "base64url").toString("utf8"),
+      ) as {
+        email: string;
+      };
+      const claimsB = JSON.parse(
+        Buffer.from(tokenB!.split(".")[1], "base64url").toString("utf8"),
+      ) as {
+        email: string;
+      };
+      expect(claimsA.email).toBe(emailRegA);
+      expect(claimsB.email).toBe(emailRegB);
+
+      // 3. When Resend rejects a recipient (e.g. onboarding@resend.dev testing restriction),
+      // signup surfaces failure headers instead of claiming the email was sent, and resend returns 503
+      simulateSandboxRejection = true;
+      process.env.EMAIL_FROM = "onboarding@resend.dev";
+
+      const resC = await auth.handler(
+        new Request("http://localhost:3000/api/auth/sign-up/email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailRegC,
+            password: passwordC,
+            name: "Account C",
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(resC.status).toBe(200);
+      expect(resC.headers.get("x-mediguide-verification-email")).toBe("failed");
+      const errHeader = decodeURIComponent(
+        resC.headers.get("x-mediguide-verification-error") ?? "",
+      );
+      expect(errHeader).toContain("EMAIL_FROM");
+
+      const resendC = await auth.handler(
+        new Request("http://localhost:3000/api/auth/send-verification-email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailRegC,
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(resendC.status).toBe(503);
+      const resendBody = (await resendC.json()) as { code?: string; message?: string };
+      expect(resendBody.code).toBe("EMAIL_DELIVERY_FAILED");
+      expect(resendBody.message).toContain("EMAIL_FROM");
+
+      for (const email of [emailRegA, emailRegB, emailRegC]) {
+        const [u] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
+        if (u) {
+          const rows = await db
+            .select({ id: auditLog.id })
+            .from(auditLog)
+            .where(eq(auditLog.userId, u.id));
+          for (const r of rows) createdAuditIds.push(r.id);
+        }
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevGmailUser === undefined) delete process.env.GMAIL_USER;
+      else process.env.GMAIL_USER = prevGmailUser;
+      if (prevGmailPass === undefined) delete process.env.GMAIL_APP_PASSWORD;
+      else process.env.GMAIL_APP_PASSWORD = prevGmailPass;
+      if (prevKey === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = prevKey;
+      if (prevFrom === undefined) delete process.env.EMAIL_FROM;
+      else process.env.EMAIL_FROM = prevFrom;
+    }
+  });
+
+  it("delivers Gmail SMTP verification and password reset emails to each recipient via Nodemailer", async () => {
+    const auth = createBetterAuth();
+    const capturedSmtp: Array<{ mailFrom: string; rcptTo: string[]; rawData: string }> = [];
+    let rejectAuth = false;
+
+    // Spin up a lightweight local TCP SMTP server so Nodemailer executes real SMTP wire traffic
+    const smtpServer = net.createServer((socket) => {
+      let buffer = "";
+      let inData = false;
+      let current = { mailFrom: "", rcptTo: [] as string[], rawData: "" };
+
+      socket.write("220 localhost ESMTP MediGuideTest\r\n");
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8");
+        while (true) {
+          if (inData) {
+            const endIdx = buffer.indexOf("\r\n.\r\n");
+            if (endIdx === -1) break;
+            current.rawData = buffer.slice(0, endIdx);
+            buffer = buffer.slice(endIdx + 5);
+            inData = false;
+            capturedSmtp.push(current);
+            current = { mailFrom: "", rcptTo: [], rawData: "" };
+            socket.write("250 2.0.0 OK queued\r\n");
+            continue;
+          }
+
+          const nl = buffer.indexOf("\r\n");
+          if (nl === -1) break;
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 2);
+          const upper = line.toUpperCase();
+
+          if (upper.startsWith("EHLO") || upper.startsWith("HELO")) {
+            socket.write("250-localhost\r\n250 AUTH PLAIN LOGIN\r\n");
+          } else if (upper.startsWith("AUTH")) {
+            if (rejectAuth) {
+              socket.write("535 5.7.8 Username and Password not accepted\r\n");
+            } else {
+              socket.write("235 2.7.0 Authentication successful\r\n");
+            }
+          } else if (upper.startsWith("MAIL FROM:")) {
+            current.mailFrom = line.slice(10).replace(/[<>]/g, "").trim();
+            socket.write("250 2.1.0 OK\r\n");
+          } else if (upper.startsWith("RCPT TO:")) {
+            current.rcptTo.push(line.slice(8).replace(/[<>]/g, "").trim().toLowerCase());
+            socket.write("250 2.1.5 OK\r\n");
+          } else if (upper === "DATA") {
+            inData = true;
+            socket.write("354 Start mail input\r\n");
+          } else if (upper === "QUIT") {
+            socket.write("221 2.0.0 Bye\r\n");
+            socket.end();
+          } else {
+            socket.write("250 OK\r\n");
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => smtpServer.listen(0, "127.0.0.1", () => resolve()));
+    const address = smtpServer.address() as net.AddressInfo;
+
+    const prevEnv = {
+      GMAIL_USER: process.env.GMAIL_USER,
+      GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD,
+      EMAIL_FROM: process.env.EMAIL_FROM,
+      EMAIL_SMTP_HOST: process.env.EMAIL_SMTP_HOST,
+      EMAIL_SMTP_PORT: process.env.EMAIL_SMTP_PORT,
+      EMAIL_SMTP_SECURE: process.env.EMAIL_SMTP_SECURE,
+    };
+
+    try {
+      process.env.GMAIL_USER = "sender-test@gmail.com";
+      process.env.GMAIL_APP_PASSWORD = "abcd efgh ijkl mnop";
+      // Verify stale @resend.dev EMAIL_FROM never overrides Gmail sender
+      process.env.EMAIL_FROM = "onboarding@resend.dev";
+      process.env.EMAIL_SMTP_HOST = "127.0.0.1";
+      process.env.EMAIL_SMTP_PORT = String(address.port);
+      process.env.EMAIL_SMTP_SECURE = "false";
+
+      // 1. Account A verification email
+      const resA = await auth.handler(
+        new Request("http://localhost:3000/api/auth/sign-up/email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailSmtpA,
+            password: passwordC,
+            name: "SMTP User A",
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(resA.status).toBe(200);
+      expect(resA.headers.get("x-mediguide-verification-email")).toBe("sent");
+
+      // 2. Account B verification email immediately after Account A
+      const resB = await auth.handler(
+        new Request("http://localhost:3000/api/auth/sign-up/email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailSmtpB,
+            password: passwordC,
+            name: "SMTP User B",
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(resB.status).toBe(200);
+      expect(resB.headers.get("x-mediguide-verification-email")).toBe("sent");
+
+      expect(capturedSmtp).toHaveLength(2);
+      expect(capturedSmtp[0].mailFrom).toBe("sender-test@gmail.com");
+      expect(capturedSmtp[0].rcptTo).toEqual([emailSmtpA]);
+      expect(capturedSmtp[0].rawData).toContain("From: MediGuide AI <sender-test@gmail.com>");
+      expect(capturedSmtp[0].rawData).toContain(`To: ${emailSmtpA}`);
+      expect(capturedSmtp[0].rawData).toContain("Subject: Verify your MediGuide AI email address");
+
+      expect(capturedSmtp[1].mailFrom).toBe("sender-test@gmail.com");
+      expect(capturedSmtp[1].rcptTo).toEqual([emailSmtpB]);
+      expect(capturedSmtp[1].rcptTo).not.toContain(emailSmtpA);
+      expect(capturedSmtp[1].rawData).toContain(`To: ${emailSmtpB}`);
+
+      // Verify Account A using token delivered over SMTP, then trigger password-reset email
+      const normalizedMimeA = capturedSmtp[0].rawData.replace(/=\r?\n/g, "");
+      const verifyTokenMatch = normalizedMimeA.match(/token=([^&\s"<]+)/);
+      expect(verifyTokenMatch?.[1]).toBeTruthy();
+
+      const verifyRes = await auth.handler(
+        new Request(
+          `http://localhost:3000/api/auth/verify-email?token=${encodeURIComponent(verifyTokenMatch![1])}&callbackURL=${encodeURIComponent("http://localhost:3000/auth/callback")}`,
+        ),
+      );
+      expect(verifyRes.status).toBe(302);
+
+      // 3. Password reset email via Gmail SMTP
+      const resetReq = await auth.handler(
+        new Request("http://localhost:3000/api/auth/request-password-reset", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailSmtpA,
+            redirectTo: "http://localhost:3000/reset-password",
+          }),
+        }),
+      );
+      expect(resetReq.status).toBe(200);
+      expect(capturedSmtp).toHaveLength(3);
+      expect(capturedSmtp[2].rcptTo).toEqual([emailSmtpA]);
+      expect(capturedSmtp[2].rawData).toContain("Subject: Reset your MediGuide AI password");
+
+      // 4. Invalid Gmail App Password (SMTP 535) triggers structured delivery failure error
+      rejectAuth = true;
+      const badSignup = await auth.handler(
+        new Request("http://localhost:3000/api/auth/sign-up/email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailSmtpErr,
+            password: passwordC,
+            name: "SMTP Auth Fail",
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(badSignup.status).toBe(200);
+      expect(badSignup.headers.get("x-mediguide-verification-email")).toBe("failed");
+      expect(
+        decodeURIComponent(badSignup.headers.get("x-mediguide-verification-error") ?? ""),
+      ).toContain("GMAIL_APP_PASSWORD");
+
+      const badResend = await auth.handler(
+        new Request("http://localhost:3000/api/auth/send-verification-email", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost:3000" },
+          body: JSON.stringify({
+            email: emailSmtpErr,
+            callbackURL: "http://localhost:3000/auth/callback",
+          }),
+        }),
+      );
+      expect(badResend.status).toBe(503);
+      const badResendJson = (await badResend.json()) as { code?: string; message?: string };
+      expect(badResendJson.code).toBe("EMAIL_DELIVERY_FAILED");
+      expect(badResendJson.message).toContain("GMAIL_APP_PASSWORD");
+
+      for (const email of [emailSmtpA, emailSmtpB, emailSmtpErr]) {
+        const [u] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
+        if (u) {
+          const rows = await db
+            .select({ id: auditLog.id })
+            .from(auditLog)
+            .where(eq(auditLog.userId, u.id));
+          for (const r of rows) createdAuditIds.push(r.id);
+        }
+      }
+    } finally {
+      await new Promise<void>((resolve) => smtpServer.close(() => resolve()));
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 });
